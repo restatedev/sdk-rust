@@ -85,8 +85,8 @@ tracing-span-filter = ["dep:tracing-subscriber"]
 lambda = [ "dep:http-serde", "dep:lambda_runtime", "dep:aws_lambda_events"]
 # jsonwebtoken crypto backend pass-through for request identity verification.
 # Enable exactly one (or call jsonwebtoken's CryptoProvider::install_default yourself).
-rust_crypto = ["restate-sdk-shared-core/rust_crypto", "jsonwebtoken?/rust_crypto", "rustls?/ring"]
-aws_lc_rs = ["restate-sdk-shared-core/aws_lc_rs", "jsonwebtoken?/aws_lc_rs", "rustls?/aws_lc_rs"]
+rust_crypto = ["restate-sdk-shared-core/rust_crypto", "jsonwebtoken?/rust_crypto"]
+aws_lc_rs = ["restate-sdk-shared-core/aws_lc_rs", "jsonwebtoken?/aws_lc_rs"]
 tunnel = [
     "hyper",
     "hyper/server",
@@ -98,6 +98,7 @@ tunnel = [
     "hyper-util/tokio",
     "rand",
     "dep:rustls",
+    "rustls/aws_lc_rs",
     "dep:rustls-native-certs",
     "dep:socket2",
     "dep:tokio-rustls",

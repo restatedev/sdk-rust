@@ -226,10 +226,10 @@ impl Config {
     }
 }
 
-/// Select the same deterministic precedence as the tunnel's rustls provider.
-/// jsonwebtoken cannot infer a provider when Cargo unifies both backend
-/// features, so install RustCrypto during preflight before any signed request
-/// can reach the shared-core verifier. An application-installed provider wins.
+/// Prefer RustCrypto when both backend features are enabled. jsonwebtoken
+/// cannot infer a provider when Cargo unifies both backend features, so install
+/// RustCrypto during preflight before any signed request can reach the
+/// shared-core verifier. An application-installed provider wins.
 fn install_identity_crypto_provider() {
     #[cfg(feature = "rust_crypto")]
     let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
