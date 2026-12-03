@@ -611,42 +611,54 @@ fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
     SockRef::from(stream).set_tcp_keepalive(&TcpKeepalive::new().with_time(TCP_KEEPALIVE))
 }
 
-fn build_tls_connector() -> Result<TlsConnector, String> {
-    #[cfg(feature = "rust_crypto")]
-    let provider = rustls::crypto::ring::default_provider();
+fn tls_provider() -> rustls::crypto::CryptoProvider {
+    // ring has no ML-KEM, and a rustls client only sends a key share for its first
+    // configured group, so make X25519MLKEM768 first.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
 
-    #[cfg(all(not(feature = "rust_crypto"), feature = "aws_lc_rs"))]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-
-    #[cfg(not(any(feature = "rust_crypto", feature = "aws_lc_rs")))]
-    return Err("the tunnel feature requires either the rust_crypto or aws_lc_rs feature".into());
-
-    #[cfg(any(feature = "rust_crypto", feature = "aws_lc_rs"))]
-    {
-        let native = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        let (added, _) = roots.add_parsable_certificates(native.certs);
-        if added == 0 {
-            return Err(format!(
-                "no usable native TLS roots were found{}",
-                if native.errors.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({:?})", native.errors)
-                }
-            ));
-        }
-        if !native.errors.is_empty() {
-            tracing::warn!(errors = ?native.errors, "Some native TLS roots could not be loaded");
-        }
-        let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("TLS protocol configuration failed: {error}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        Ok(TlsConnector::from(Arc::new(config)))
+fn tls_client_config() -> Result<rustls::ClientConfig, String> {
+    let native = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(native.certs);
+    if added == 0 {
+        return Err(format!(
+            "no usable native TLS roots were found{}",
+            if native.errors.is_empty() {
+                String::new()
+            } else {
+                format!(" ({:?})", native.errors)
+            }
+        ));
     }
+    if !native.errors.is_empty() {
+        tracing::warn!(errors = ?native.errors, "Some native TLS roots could not be loaded");
+    }
+    tls_client_config_with_roots(tls_provider(), roots)
+}
+
+fn tls_client_config_with_roots(
+    provider: rustls::crypto::CryptoProvider,
+    roots: rustls::RootCertStore,
+) -> Result<rustls::ClientConfig, String> {
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol configuration failed: {error}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
+}
+
+fn build_tls_connector() -> Result<TlsConnector, String> {
+    Ok(TlsConnector::from(Arc::new(tls_client_config()?)))
 }
 
 struct Backoff {
@@ -677,6 +689,28 @@ impl Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_config_prefers_post_quantum_and_h2() {
+        let provider = tls_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+
+        // Empty roots keep this independent of the host's native CA store.
+        let config = tls_client_config_with_roots(tls_provider(), rustls::RootCertStore::empty())
+            .expect("TLS client config");
+        assert_eq!(
+            config
+                .crypto_provider()
+                .kx_groups
+                .first()
+                .map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec()]);
+    }
 
     #[test]
     fn backoff_is_bounded_and_resets() {

@@ -98,6 +98,8 @@ tunnel = [
     "hyper-util/tokio",
     "rand",
     "dep:rustls",
+    "rustls/aws_lc_rs",
+    "rustls/prefer-post-quantum",
     "dep:rustls-native-certs",
     "dep:socket2",
     "dep:tokio-rustls",
