@@ -68,6 +68,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+/// How long the accept loop pauses after an error that isn't about a single connection.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Http server to expose your Restate services.
 pub struct HttpServer {
     endpoint: Endpoint,
@@ -114,7 +117,27 @@ impl HttpServer {
         // Our server accept loop
         loop {
             tokio::select! {
-                Ok((stream, remote)) = listener.accept() => {
+                accepted = listener.accept() => {
+                    let (stream, remote) = match accepted {
+                        Ok(accepted) => accepted,
+                        // The connection went away before we accepted it; take the next one.
+                        Err(e) if is_connection_error(&e) => continue,
+                        // Other errors (e.g. running out of file descriptors) don't break the
+                        // listener either, but retrying right away would spin while they last.
+                        Err(e) => {
+                            warn!(
+                                "Error accepting connection, retrying in {:?}: {e}",
+                                ACCEPT_ERROR_BACKOFF
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                                _ = &mut signal => {
+                                    info!("Shutting down");
+                                    break;
+                                }
+                            }
+                        }
+                    };
                     let endpoint = endpoint.clone();
 
                     let conn = http2::Builder::new(TokioExecutor::default())
@@ -144,4 +167,15 @@ impl HttpServer {
             }
         }
     }
+}
+
+/// Errors about a single pending connection, which `accept` can return while the listener itself
+/// is fine.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
 }
