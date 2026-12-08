@@ -138,6 +138,11 @@ impl HttpServer {
                             }
                         }
                     };
+                    // Without this, Nagle's algorithm holds back small HTTP/2 frames
+                    // until the peer acks, stalling the invocation stream.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        warn!("Failed to set TCP_NODELAY on connection {remote}: {e}");
+                    }
                     let endpoint = endpoint.clone();
 
                     let conn = http2::Builder::new(TokioExecutor::default())
