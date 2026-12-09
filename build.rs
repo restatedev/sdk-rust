@@ -20,18 +20,10 @@ fn main() -> std::io::Result<()> {
     let mut parsed_content: serde_json::Value =
         serde_json::from_reader(File::open("./endpoint_manifest_schema.json").unwrap()).unwrap();
 
-    // Patch schema for https://github.com/oxidecomputer/typify/issues/531
-    // We can get rid of this once the issue in typify is solved.
-    Pointer::from_static(
-        "/properties/services/items/properties/handlers/items/properties/input/default",
-    )
-    .delete(&mut parsed_content);
+    // The schema gives `examples` as an object, but JSON Schema requires an
+    // array, so drop them before handing the schema to typify.
     Pointer::from_static(
         "/properties/services/items/properties/handlers/items/properties/input/examples",
-    )
-    .delete(&mut parsed_content);
-    Pointer::from_static(
-        "/properties/services/items/properties/handlers/items/properties/output/default",
     )
     .delete(&mut parsed_content);
     Pointer::from_static(
@@ -40,14 +32,13 @@ fn main() -> std::io::Result<()> {
     .delete(&mut parsed_content);
 
     // Instantiate type space and run code-generation
-    let mut type_space =
-        TypeSpace::new(TypeSpaceSettings::default().with_derive("Clone".to_owned()));
+    let mut type_space = TypeSpace::new(&TypeSpaceSettings::default());
     type_space
         .add_root_schema(serde_json::from_value(parsed_content).unwrap())
         .unwrap();
 
     std::fs::write(
         out_dir.join("endpoint_manifest.rs"),
-        prettyplease::unparse(&syn::parse2::<syn::File>(type_space.to_stream()).unwrap()),
+        prettyplease::unparse(&syn::parse2::<syn::File>(type_space.to_stream().unwrap()).unwrap()),
     )
 }
