@@ -97,14 +97,11 @@ type DurableFutureString<'ctx> =
 /// Turn an [`AwaitableCommand`] into a boxed durable future resolving to a `String`, registering
 /// awakeable state as needed. Sleep is normalized to the `"sleep"` value via
 /// [`DurableFuture::map_ok`] so all awaitables share one output type.
-///
-/// `run` commands are a `RunFuture`, not a [`DurableFuture`], so they cannot participate in a
-/// combinator: this errors out for them.
 fn build_awaitable<'ctx>(
     context: &ObjectContext<'ctx>,
     command: AwaitableCommand,
-) -> Result<DurableFutureString<'ctx>, TerminalError> {
-    Ok(match command {
+) -> DurableFutureString<'ctx> {
+    match command {
         AwaitableCommand::CreateAwakeable { awakeable_key } => {
             let (awakeable_id, fut) = context.awakeable::<String>();
             context.set::<String>(&format!("awk-{awakeable_key}"), awakeable_id);
@@ -118,13 +115,13 @@ fn build_awaitable<'ctx>(
                 .sleep(Duration::from_millis(timeout_millis))
                 .map_ok(|()| "sleep".to_string()),
         ),
-        AwaitableCommand::RunReturns { .. }
-        | AwaitableCommand::RunThrowTerminalException { .. } => {
-            return Err(TerminalError::new(
-                "run commands cannot participate in a combinator in the Rust SDK",
-            ));
+        AwaitableCommand::RunReturns { value } => {
+            Box::pin(context.run::<_, _, String>(|| async move { Ok(value) }))
         }
-    })
+        AwaitableCommand::RunThrowTerminalException { reason } => Box::pin(
+            context.run::<_, _, String>(|| async move { Err(TerminalError::new(reason))? }),
+        ),
+    }
 }
 
 /// Drive a set of awaitables through the given combinator semantics using
@@ -199,7 +196,7 @@ impl VirtualObjectCommandInterpreter {
             match cmd {
                 Command::AwaitAny { commands } | Command::AwaitFirstCompleted { commands } => {
                     last_result = run_combinator(
-                        build_awaitables(&context, commands)?,
+                        build_awaitables(&context, commands),
                         Combinator::FirstCompleted,
                     )
                     .await?;
@@ -207,21 +204,21 @@ impl VirtualObjectCommandInterpreter {
                 Command::AwaitAnySuccessful { commands }
                 | Command::AwaitFirstSucceededOrAllFailed { commands } => {
                     last_result = run_combinator(
-                        build_awaitables(&context, commands)?,
+                        build_awaitables(&context, commands),
                         Combinator::FirstSucceeded,
                     )
                     .await?;
                 }
                 Command::AwaitAllSucceededOrFirstFailed { commands } => {
                     last_result = run_combinator(
-                        build_awaitables(&context, commands)?,
+                        build_awaitables(&context, commands),
                         Combinator::AllSucceeded,
                     )
                     .await?;
                 }
                 Command::AwaitAllCompleted { commands } => {
                     last_result = run_combinator(
-                        build_awaitables(&context, commands)?,
+                        build_awaitables(&context, commands),
                         Combinator::AllCompleted,
                     )
                     .await?;
@@ -393,12 +390,11 @@ impl VirtualObjectCommandInterpreter {
     }
 }
 
-/// Build a boxed durable future per command (see [`build_awaitable`]), erroring if any is a `run`
-/// (which cannot be combined).
+/// Build a boxed durable future per command (see [`build_awaitable`]).
 fn build_awaitables<'ctx>(
     context: &ObjectContext<'ctx>,
     commands: Vec<AwaitableCommand>,
-) -> Result<Vec<DurableFutureString<'ctx>>, TerminalError> {
+) -> Vec<DurableFutureString<'ctx>> {
     commands
         .into_iter()
         .map(|command| build_awaitable(context, command))

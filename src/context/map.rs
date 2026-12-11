@@ -52,6 +52,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapDurableFuture<F, M> {
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
     }
+
+    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
+        self.fut.poll_run_closure(cx)
+    }
 }
 
 impl<F, M, U> DurableFuture for MapDurableFuture<F, M>
@@ -105,6 +109,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapOkDurableFuture<F, M>
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
     }
+
+    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
+        self.fut.poll_run_closure(cx)
+    }
 }
 
 impl<F, M, T, U> DurableFuture for MapOkDurableFuture<F, M>
@@ -157,6 +165,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapErrDurableFuture<F, M
 
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
+    }
+
+    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
+        self.fut.poll_run_closure(cx)
     }
 }
 
