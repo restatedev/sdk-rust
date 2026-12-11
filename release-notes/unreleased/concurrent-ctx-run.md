@@ -39,3 +39,4 @@ replay (#134). It now fails loudly instead.
 - Replace `tokio::join!`/`join_all`/`FuturesUnordered` over Restate futures (including `ctx.run()`)
   with `select!` or `DurableFuturesUnordered`.
 - Sequential code (awaiting one Restate future at a time) is unaffected.
+- `restate-sdk-shared-core` is bumped to `8.7.4`.
