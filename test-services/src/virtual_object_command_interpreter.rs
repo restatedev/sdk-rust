@@ -60,6 +60,9 @@ pub(crate) enum AwaitableCommand {
     Sleep { timeout_millis: u64 },
     #[serde(rename = "runReturns")]
     RunReturns { value: String },
+    /// A run whose closure sleeps in-process (not `ctx.sleep`), then returns `value`.
+    #[serde(rename = "runSleeps")]
+    RunSleeps { duration_millis: u64, value: String },
     #[serde(rename = "runThrowTerminalException")]
     RunThrowTerminalException { reason: String },
 }
@@ -118,6 +121,13 @@ fn build_awaitable<'ctx>(
         AwaitableCommand::RunReturns { value } => {
             Box::pin(context.run::<_, _, String>(|| async move { Ok(value) }))
         }
+        AwaitableCommand::RunSleeps {
+            duration_millis,
+            value,
+        } => Box::pin(context.run::<_, _, String>(move || async move {
+            tokio::time::sleep(Duration::from_millis(duration_millis)).await;
+            Ok(value)
+        })),
         AwaitableCommand::RunThrowTerminalException { reason } => Box::pin(
             context.run::<_, _, String>(|| async move { Err(TerminalError::new(reason))? }),
         ),
@@ -258,6 +268,18 @@ impl VirtualObjectCommandInterpreter {
                         AwaitableCommand::RunReturns { value } => {
                             context
                                 .run::<_, _, String>(|| async move { Ok(value) })
+                                .await?
+                        }
+                        AwaitableCommand::RunSleeps {
+                            duration_millis,
+                            value,
+                        } => {
+                            context
+                                .run::<_, _, String>(move || async move {
+                                    tokio::time::sleep(Duration::from_millis(duration_millis))
+                                        .await;
+                                    Ok(value)
+                                })
                                 .await?
                         }
                         AwaitableCommand::RunThrowTerminalException { reason } => {
