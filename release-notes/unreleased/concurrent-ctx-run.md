@@ -38,5 +38,12 @@ replay (#134). It now fails loudly instead.
 ### Impact on Users
 - Replace `tokio::join!`/`join_all`/`FuturesUnordered` over Restate futures (including `ctx.run()`)
   with `select!` or `DurableFuturesUnordered`.
-- Sequential code (awaiting one Restate future at a time) is unaffected.
+- Sequential code (awaiting one Restate future at a time) is unaffected. A Restate future that was
+  polled by a non-Restate combinator (e.g. `tokio::time::timeout(d, &mut fut)`) and then kept
+  without completing still counts as being awaited: await it to completion or drop it, before
+  awaiting other Restate futures.
+- `ctx.run()` now also implements `DurableFuture`. If both `restate_sdk::context::DurableFuture`
+  and `futures::FutureExt`/`TryFutureExt` are in scope (including inside `select!` arms, where the
+  macro imports `DurableFuture`), calls such as `ctx.run(..).map_ok(..)` become ambiguous (E0034).
+  Use fully qualified syntax, e.g. `TryFutureExt::map_ok(ctx.run(..), ..)`.
 - `restate-sdk-shared-core` is bumped to `8.7.4`.
