@@ -18,9 +18,9 @@ while let Some((index, result)) = runs.next().await? {
 ```
 
 `ctx.run()` closures are executed lazily, only when their future is awaited (directly or through a
-combinator). The closure is owned by its future: dropping the future drops the closure. Durable
-futures can also be passed by reference to `select!` (e.g. `res = &mut my_run => ...`), to keep
-them around and await them later; a kept `ctx.run()` closure is paused while not awaited.
+combinator). The closure is owned by its future: dropping the future drops the closure. A
+`ctx.run()` future kept in a `DurableFuturesUnordered` is paused while not awaited, and continues
+on the next `next()` call.
 
 ## Behavioral Change
 

@@ -1,5 +1,6 @@
 use crate::endpoint::ContextInternal;
 use restate_sdk_shared_core::NotificationHandle;
+use std::pin::Pin;
 use std::task::Context;
 
 // Sealed future trait, used by select statement
@@ -12,9 +13,8 @@ pub trait SealedDurableFuture {
     /// execute it. Returns true if the closure completed, and its result was proposed.
     ///
     /// Used by the Restate combinators to execute the run closures of the awaited futures
-    /// concurrently. Implementations must not move out of `self`, as this might be invoked
-    /// on a pinned future.
-    fn poll_run_closure(&mut self, _cx: &mut Context<'_>) -> bool {
+    /// concurrently.
+    fn poll_run_closure(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> bool {
         false
     }
 }

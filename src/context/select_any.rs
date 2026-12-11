@@ -1,5 +1,6 @@
 use crate::context::DurableFuture;
 use crate::errors::TerminalError;
+use std::pin::Pin;
 
 /// A collection of durable futures that yields results as they complete,
 /// similar to [`futures::stream::FuturesUnordered`].
@@ -51,7 +52,7 @@ use crate::errors::TerminalError;
 /// # }
 /// ```
 pub struct DurableFuturesUnordered<F> {
-    futures: Vec<(usize, F)>,
+    futures: Vec<(usize, Pin<Box<F>>)>,
     next_index: usize,
 }
 
@@ -69,7 +70,7 @@ impl<F> DurableFuturesUnordered<F> {
     pub fn push(&mut self, future: F) -> usize {
         let index = self.next_index;
         self.next_index += 1;
-        self.futures.push((index, future));
+        self.futures.push((index, Box::pin(future)));
         index
     }
 
@@ -92,7 +93,7 @@ impl<F> Default for DurableFuturesUnordered<F> {
 
 impl<F> FromIterator<F> for DurableFuturesUnordered<F> {
     fn from_iter<I: IntoIterator<Item = F>>(iter: I) -> Self {
-        let futures: Vec<_> = iter.into_iter().enumerate().collect();
+        let futures: Vec<_> = iter.into_iter().map(Box::pin).enumerate().collect();
         let next_index = futures.len();
         Self {
             futures,
@@ -121,7 +122,7 @@ impl<F: DurableFuture> DurableFuturesUnordered<F> {
             .select_and_poll_run_closures(handles, |cx| {
                 let mut proposed_run_completion = false;
                 for (_, f) in futures.iter_mut() {
-                    proposed_run_completion |= f.poll_run_closure(cx);
+                    proposed_run_completion |= f.as_mut().poll_run_closure(cx);
                 }
                 proposed_run_completion
             })

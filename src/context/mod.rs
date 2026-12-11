@@ -1263,15 +1263,17 @@ impl<'a, O> macro_support::SealedDurableFuture
         (**self).handle()
     }
 
-    fn poll_run_closure(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        // SAFETY: poll_run_closure implementations never move out of self.
-        unsafe { self.as_mut().get_unchecked_mut() }.poll_run_closure(cx)
+    fn poll_run_closure(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> bool {
+        self.get_mut().as_mut().poll_run_closure(cx)
     }
 }
 
 impl<'a, O> DurableFuture for std::pin::Pin<Box<dyn DurableFuture<Output = O> + Send + 'a>> {}
 
-impl<F: macro_support::SealedDurableFuture + ?Sized> macro_support::SealedDurableFuture for &mut F {
+// Keeps `select! { res = &mut fut => .. }` working, as it did before through auto-deref.
+impl<F: macro_support::SealedDurableFuture + Unpin + ?Sized> macro_support::SealedDurableFuture
+    for &mut F
+{
     fn inner_context(&self) -> ContextInternal {
         (**self).inner_context()
     }
@@ -1280,14 +1282,10 @@ impl<F: macro_support::SealedDurableFuture + ?Sized> macro_support::SealedDurabl
         (**self).handle()
     }
 
-    fn poll_run_closure(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        (**self).poll_run_closure(cx)
+    fn poll_run_closure(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> bool {
+        std::pin::Pin::new(&mut **self.get_mut()).poll_run_closure(cx)
     }
 }
-
-/// Allows passing a durable future by reference to the Restate combinators, to keep it around
-/// (e.g. to await it again later, if it didn't complete).
-impl<F: DurableFuture + Unpin + ?Sized> DurableFuture for &mut F {}
 
 pub(crate) mod private {
     use super::*;

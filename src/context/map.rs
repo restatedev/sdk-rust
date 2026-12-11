@@ -53,8 +53,8 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapDurableFuture<F, M> {
         self.fut.handle()
     }
 
-    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
-        self.fut.poll_run_closure(cx)
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
     }
 }
 
@@ -110,8 +110,8 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapOkDurableFuture<F, M>
         self.fut.handle()
     }
 
-    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
-        self.fut.poll_run_closure(cx)
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
     }
 }
 
@@ -167,8 +167,8 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapErrDurableFuture<F, M
         self.fut.handle()
     }
 
-    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
-        self.fut.poll_run_closure(cx)
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
     }
 }
 

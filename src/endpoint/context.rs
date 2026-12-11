@@ -990,8 +990,9 @@ impl ContextInternal {
 /// The closure is executed lazily as well: only once the VM asks to (`ExecuteRun`), which happens
 /// when this future is part of the awaited future, either awaited directly or through a Restate
 /// combinator such as [`crate::select!`]. The closure is owned by this future: if this future is
-/// kept around (e.g. it lost a `select!` by reference), the closure is paused while the user
-/// code awaits other futures, and resumes the next time this future is awaited.
+/// kept around (e.g. it is still in a [`crate::context::DurableFuturesUnordered`] after `next()`
+/// returned another future), the closure is paused while the user code awaits other futures, and
+/// resumes the next time this future is awaited.
 /// If this future is dropped, the closure is dropped as well.
 ///
 /// TODO(release_run) the VM still considers a paused or dropped run as executing. Once shared-core
@@ -1007,6 +1008,8 @@ struct RunFutureImpl<Run, Ret, RunFnFut> {
     await_loop: Option<AwaitLoop>,
     /// The invocation got cancelled while the closure was executing.
     cancelled: bool,
+    /// This future returned `Poll::Ready`.
+    completed: bool,
     phantom_data: PhantomData<fn() -> Ret>,
 }
 
@@ -1037,6 +1040,7 @@ where
             closure: RunClosureState::NotStarted(closure),
             await_loop: None,
             cancelled: false,
+            completed: false,
             phantom_data: PhantomData,
         }
     }
@@ -1174,6 +1178,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        assert!(!this.completed, "ctx.run() future polled after completion");
         let handle = this.handle();
 
         if this.cancelled {
@@ -1183,6 +1188,7 @@ where
             if matches!(this.closure, RunClosureState::Executing { .. }) {
                 return Poll::Pending;
             }
+            this.completed = true;
             return Poll::Ready(Err(cancelled_failure().into()));
         }
 
@@ -1211,7 +1217,10 @@ where
             Err(e) => Err(e.into()),
         };
         match res {
-            Ok(r) => Poll::Ready(r),
+            Ok(r) => {
+                this.completed = true;
+                Poll::Ready(r)
+            }
             Err(e) => {
                 this.ctx.fail(e);
 
@@ -1238,8 +1247,8 @@ where
         RunFutureImpl::handle(self)
     }
 
-    fn poll_run_closure(&mut self, cx: &mut Context<'_>) -> bool {
-        self.poll_closure(cx)
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.get_mut().poll_closure(cx)
     }
 }
 

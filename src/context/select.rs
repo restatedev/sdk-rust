@@ -72,7 +72,7 @@ macro_rules! select {
         use $crate::context::DurableFuture;
         use $crate::context::macro_support::SealedDurableFuture;
 
-        let mut futures_init = ($( $fut, )+);
+        let mut futures_init = ($( ::core::pin::pin!($fut), )+);
         let handles = vec![$(
             $crate::count_field!(futures_init.$($skip)*).handle()
         ,)+];
@@ -81,7 +81,7 @@ macro_rules! select {
         let selected = inner_context.select_and_poll_run_closures(handles, |cx| {
             let mut proposed_run_completion = false;
             $(
-                proposed_run_completion |= $crate::count_field!(futures_init.$($skip)*).poll_run_closure(cx);
+                proposed_run_completion |= $crate::count_field!(futures_init.$($skip)*).as_mut().poll_run_closure(cx);
             )+
             proposed_run_completion
         }).await;
