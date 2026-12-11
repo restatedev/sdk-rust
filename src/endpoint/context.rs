@@ -1,31 +1,32 @@
+use crate::context::macro_support::SealedDurableFuture;
 use crate::context::{
     CallFuture, DurableFuture, InvocationHandle, Request, RequestTarget, RunClosure, RunFuture,
     RunRetryPolicy, SendHandle,
 };
-use crate::endpoint::futures::async_result_poll::VmAsyncResultPollFuture;
+use crate::endpoint::futures::await_loop::{AwaitLoop, AwaitOutcome};
 use crate::endpoint::futures::durable_future_impl::DurableFutureImpl;
 use crate::endpoint::futures::intercept_error::InterceptErrorFuture;
-use crate::endpoint::futures::select_poll::VmSelectAsyncResultPollFuture;
 use crate::endpoint::futures::trap::TrapFuture;
 use crate::endpoint::handler_state::HandlerStateNotifier;
-use crate::endpoint::{Error, ErrorInner, InputReceiver, OutputSender};
+use crate::endpoint::{BoxError, Error, ErrorInner, InputReceiver, OutputSender};
 use crate::errors::{HandlerErrorInner, HandlerResult, TerminalError};
 use crate::serde::{Deserialize, Serialize};
-use futures::future::{BoxFuture, Either, Shared};
-use futures::{FutureExt, TryFutureExt};
+use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::{Either, Shared};
 use pin_project_lite::pin_project;
 use restate_sdk_shared_core::{
-    AttachInvocationTarget, AwaitResponse, AwakeableHandle, CoreVM, Error as CoreError, Header,
-    NonEmptyValue, NotificationHandle, OnMaxAttempts, PayloadOptions, RetryPolicy, RunExitResult,
-    RunHandle, Target, TerminalFailure, UnresolvedFuture, VM, Value,
+    AttachInvocationTarget, AwakeableHandle, CoreVM, Error as CoreError, Header, NonEmptyValue,
+    NotificationHandle, OnMaxAttempts, PayloadOptions, RetryPolicy, RunExitResult, RunHandle,
+    Target, TerminalFailure, VM, Value,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn, ready};
 use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 // wasm32-unknown-unknown has no std clock: `std::time::{Instant, SystemTime}::now()`
@@ -41,6 +42,12 @@ pub struct ContextInternalInner {
     pub(crate) read: InputReceiver,
     pub(crate) write: OutputSender,
     pub(super) handler_state: HandlerStateNotifier,
+
+    /// True while user code is awaiting a Restate future, see [AwaitLoop].
+    /// User code can await only one Restate future at a time.
+    pub(crate) awaiting: bool,
+    /// Runs the VM asked to execute (`AwaitResponse::ExecuteRun`), whose closure didn't start yet.
+    pub(crate) runs_to_execute: HashSet<NotificationHandle>,
 
     /// We remember here the state of the span replaying field state, because setting it might be expensive (it's guarded behind locks and other stuff).
     /// For details, see [ContextInternalInner::maybe_flip_span_replaying_field]
@@ -59,7 +66,34 @@ impl ContextInternalInner {
             read,
             write,
             handler_state,
+            awaiting: false,
+            runs_to_execute: HashSet::new(),
             span_replaying_field_state: false,
+        }
+    }
+
+    /// Write out the output buffered in the VM.
+    pub(crate) fn flush_output(&mut self) -> Result<(), ErrorInner> {
+        // Skip empty buffers: take_output returns an empty buffer when there's
+        // nothing to send (e.g. while replaying completed entries). Sending it
+        // would emit an empty HTTP/2 DATA frame per replayed await, which some
+        // proxies (e.g. Envoy) reject when consecutive. See sdk-rust#114.
+        let b = self.vm.take_output();
+        if !b.is_empty() && !self.write.send(b) {
+            return Err(ErrorInner::Suspended);
+        }
+        Ok(())
+    }
+
+    /// Pass the result of reading the input stream to the VM.
+    pub(crate) fn notify_input(&mut self, read_result: Option<Result<Bytes, BoxError>>) {
+        match read_result {
+            Some(Ok(b)) => self.vm.notify_input(b),
+            Some(Err(e)) => self.vm.notify_error(
+                CoreError::new(500u16, format!("Error when reading the body {e:?}",)),
+                None,
+            ),
+            None => self.vm.notify_input_closed(),
         }
     }
 
@@ -90,9 +124,10 @@ const _: () = is_send_sync::<ContextInternal>();
 
 macro_rules! must_lock {
     ($mutex:expr) => {
-        $mutex.try_lock().expect("You're trying to await two futures at the same time and/or trying to perform some operation on the restate context while awaiting a future. This is not supported!")
+        $mutex.try_lock().expect("You're trying to use the restate context in parallel (e.g. from another task/thread) while awaiting a future. This is not supported!")
     };
 }
+pub(crate) use must_lock;
 
 macro_rules! unwrap_or_trap {
     ($inner_lock:expr, $res:expr) => {
@@ -355,9 +390,34 @@ impl ContextInternal {
         &self,
         handles: Vec<NotificationHandle>,
     ) -> impl Future<Output = Result<usize, TerminalError>> + Send {
+        self.select_and_poll_run_closures(handles, |_| false)
+    }
+
+    /// Like [`Self::select`], but `poll_run_closures` polls the `ctx.run()` closures of the
+    /// selected futures (see [`SealedDurableFuture::poll_run_closure`]), so they can be executed
+    /// concurrently while awaiting. Used by [`crate::select!`] and
+    /// [`crate::context::DurableFuturesUnordered`].
+    #[doc(hidden)]
+    pub fn select_and_poll_run_closures<P>(
+        &self,
+        handles: Vec<NotificationHandle>,
+        mut poll_run_closures: P,
+    ) -> impl Future<Output = Result<usize, TerminalError>> + use<P>
+    where
+        P: FnMut(&mut Context<'_>) -> bool,
+    {
+        let mut await_loop = AwaitLoop::first_completed(Arc::clone(&self.inner), handles);
         InterceptErrorFuture::new(
             self.clone(),
-            VmSelectAsyncResultPollFuture::new(self.inner.clone(), handles).map_err(Error::from),
+            poll_fn(move |cx| {
+                Poll::Ready(
+                    match ready!(await_loop.poll_await(cx, &mut poll_run_closures)) {
+                        Ok(AwaitOutcome::Completed(idx)) => Ok(Ok(idx)),
+                        Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
+                        Err(e) => Err(Error::from(e)),
+                    },
+                )
+            }),
         )
     }
 
@@ -826,14 +886,13 @@ impl ContextInternal {
     pub fn run<'a, Run, Fut, Out>(
         &'a self,
         run_closure: Run,
-    ) -> impl RunFuture<Result<Out, TerminalError>> + Send + 'a
+    ) -> impl RunFuture<Result<Out, TerminalError>> + DurableFuture + Send + 'a
     where
         Run: RunClosure<Fut = Fut, Output = Out> + Send + 'a,
         Fut: Future<Output = HandlerResult<Out>> + Send + 'a,
         Out: Serialize + Deserialize + 'static,
     {
-        let this = Arc::clone(&self.inner);
-        InterceptErrorFuture::new(self.clone(), RunFutureImpl::new(this, run_closure))
+        RunFutureImpl::new(self.clone(), run_closure)
     }
 
     // Used by codegen
@@ -923,81 +982,175 @@ impl ContextInternal {
     }
 }
 
-pin_project! {
-    struct RunFutureImpl<Run, Ret, RunFnFut> {
-        name: String,
-        retry_policy: RetryPolicy,
-        phantom_data: PhantomData<fn() -> Ret>,
-        #[pin]
-        state: RunState<Run, RunFnFut, Ret>,
-    }
+/// Future returned by `ctx.run()`.
+///
+/// The run command is registered lazily (on the first [`SealedDurableFuture::handle`] or poll),
+/// so the builder methods of [`RunFuture`] can still be used after `ctx.run()`.
+///
+/// The closure is executed lazily as well: only once the VM asks to (`ExecuteRun`), which happens
+/// when this future is part of the awaited future, either awaited directly or through a Restate
+/// combinator such as [`crate::select!`]. The closure is owned by this future: if this future is
+/// kept around (e.g. it is still in a [`crate::context::DurableFuturesUnordered`] after `next()`
+/// returned another future), the closure is paused while the user code awaits other futures, and
+/// resumes the next time this future is awaited.
+/// If this future is dropped, the closure is dropped as well.
+///
+/// TODO(release_run) the VM still considers a paused or dropped run as executing. With shared-core
+///  8.7.4, this means that while such a run is around, the SDK doesn't send `AwaitingOn` anymore,
+///  so Restate doesn't suspend the invocation proactively, but only once the inactivity timeout
+///  closes the input. Once shared-core exposes a way to release an executing run, call it at the
+///  end of each await for the started but unfinished runs, and when dropping this future.
+struct RunFutureImpl<Run, Ret, RunFnFut> {
+    ctx: ContextInternal,
+    name: String,
+    retry_policy: RetryPolicy,
+    handle: OnceLock<NotificationHandle>,
+    closure: RunClosureState<Run, RunFnFut>,
+    /// Present while this future is awaited directly.
+    await_loop: Option<AwaitLoop>,
+    /// The invocation got cancelled while the closure was executing.
+    cancelled: bool,
+    /// This future returned `Poll::Ready`.
+    completed: bool,
+    phantom_data: PhantomData<fn() -> Ret>,
 }
 
-pin_project! {
-    #[project = RunStateProj]
-    enum RunState<Run, RunFnFut, Ret> {
-        New {
-            ctx: Option<Arc<Mutex<ContextInternalInner>>>,
-            closure: Option<Run>,
-        },
-        ClosureRunning {
-            ctx: Option<Arc<Mutex<ContextInternalInner>>>,
-            handle: NotificationHandle,
-            start_time: Instant,
-            #[pin]
-            closure_fut: RunFnFut,
-        },
-        WaitingResultFut {
-            result_fut: BoxFuture<'static, Result<Result<Ret, TerminalError>, Error>>
-        }
-    }
+enum RunClosureState<Run, RunFnFut> {
+    NotStarted(Run),
+    Executing {
+        fut: Pin<Box<RunFnFut>>,
+        start_time: Instant,
+    },
+    Done,
 }
 
-impl<Run, Ret, RunFnFut> RunFutureImpl<Run, Ret, RunFnFut> {
-    fn new(ctx: Arc<Mutex<ContextInternalInner>>, closure: Run) -> Self {
+// Nothing is structurally pinned: the closure is never pinned, and its future is boxed.
+impl<Run, Ret, RunFnFut> Unpin for RunFutureImpl<Run, Ret, RunFnFut> {}
+
+impl<Run, Ret, RunFnFut> RunFutureImpl<Run, Ret, RunFnFut>
+where
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
+    Ret: Serialize + Deserialize,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
+{
+    fn new(ctx: ContextInternal, closure: Run) -> Self {
         Self {
+            ctx,
             name: "".to_string(),
             retry_policy: RetryPolicy::Infinite,
+            handle: OnceLock::new(),
+            closure: RunClosureState::NotStarted(closure),
+            await_loop: None,
+            cancelled: false,
+            completed: false,
             phantom_data: PhantomData,
-            state: RunState::New {
-                ctx: Some(ctx),
-                closure: Some(closure),
-            },
         }
     }
 
-    fn boxed_result_fut(
-        ctx: Arc<Mutex<ContextInternalInner>>,
-        handle: NotificationHandle,
-    ) -> BoxFuture<'static, Result<Result<Ret, TerminalError>, Error>>
-    where
-        Ret: Deserialize,
-    {
-        get_async_result(Arc::clone(&ctx), handle)
-            .map(|res| match res {
-                Ok(Value::Success(mut s)) => {
-                    let t =
-                        Ret::deserialize(&mut s).map_err(|e| Error::deserialization("run", e))?;
-                    Ok(Ok(t))
+    /// Registers the run command, if not done already.
+    fn handle(&self) -> NotificationHandle {
+        *self.handle.get_or_init(|| {
+            let mut inner_lock = must_lock!(self.ctx.inner);
+            match inner_lock.vm.sys_run(self.name.clone()) {
+                Ok(RunHandle { handle, .. }) => {
+                    inner_lock.maybe_flip_span_replaying_field();
+                    handle
                 }
-                Ok(Value::Failure(f)) => Ok(Err(f.into())),
-                Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
-                    variant: <&'static str>::from(v),
-                    syscall: "run",
+                Err(e) => {
+                    inner_lock.fail(e.into());
+                    NotificationHandle::from(u32::MAX)
                 }
-                .into()),
-                Err(e) => Err(e),
-            })
-            .boxed()
+            }
+        })
+    }
+
+    /// Polls the closure, starting it if the VM asked to execute it.
+    ///
+    /// Returns true if the closure completed, and its result was proposed to the VM.
+    fn poll_closure(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            match &mut self.closure {
+                RunClosureState::NotStarted(_) => {
+                    let Some(handle) = self.handle.get() else {
+                        return false;
+                    };
+                    if !must_lock!(self.ctx.inner).runs_to_execute.remove(handle) {
+                        return false;
+                    }
+                    let RunClosureState::NotStarted(closure) =
+                        mem::replace(&mut self.closure, RunClosureState::Done)
+                    else {
+                        unreachable!()
+                    };
+                    self.closure = RunClosureState::Executing {
+                        fut: Box::pin(closure.run()),
+                        start_time: Instant::now(),
+                    };
+                }
+                RunClosureState::Executing { fut, start_time } => {
+                    let Poll::Ready(res) = fut.as_mut().poll(cx) else {
+                        return false;
+                    };
+                    let attempt_duration = start_time.elapsed();
+                    self.closure = RunClosureState::Done;
+
+                    let res = match res {
+                        Ok(t) => match Ret::serialize(&t) {
+                            Ok(b) => RunExitResult::Success(b),
+                            Err(e) => {
+                                self.ctx.fail(Error::serialization("run", e));
+                                cx.waker().wake_by_ref();
+                                return false;
+                            }
+                        },
+                        Err(e) => match e.0 {
+                            HandlerErrorInner::Retryable(err) => RunExitResult::RetryableFailure {
+                                attempt_duration,
+                                error: CoreError::new(500u16, err.to_string()),
+                            },
+                            HandlerErrorInner::Terminal(t) => {
+                                RunExitResult::TerminalFailure(TerminalError(t).into())
+                            }
+                        },
+                    };
+                    let handle = *self
+                        .handle
+                        .get()
+                        .expect("The run must have been registered to execute the closure");
+                    let _ = must_lock!(self.ctx.inner).vm.propose_run_completion(
+                        handle,
+                        res,
+                        mem::take(&mut self.retry_policy),
+                    );
+                    return true;
+                }
+                RunClosureState::Done => return false,
+            }
+        }
+    }
+
+    fn take_result(&self, handle: NotificationHandle) -> Result<Result<Ret, TerminalError>, Error> {
+        match take_notification(&self.ctx.inner, handle) {
+            Ok(Value::Success(mut s)) => {
+                let t = Ret::deserialize(&mut s).map_err(|e| Error::deserialization("run", e))?;
+                Ok(Ok(t))
+            }
+            Ok(Value::Failure(f)) => Ok(Err(f.into())),
+            Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
+                variant: <&'static str>::from(v),
+                syscall: "run",
+            }
+            .into()),
+            Err(e) => Err(e),
+        }
     }
 }
 
-impl<Run, Ret, RunFnFut> RunFuture<Result<Result<Ret, TerminalError>, Error>>
-    for RunFutureImpl<Run, Ret, RunFnFut>
+impl<Run, Ret, RunFnFut> RunFuture<Result<Ret, TerminalError>> for RunFutureImpl<Run, Ret, RunFnFut>
 where
-    Run: RunClosure<Fut = RunFnFut, Output = Ret> + Send,
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
     Ret: Serialize + Deserialize,
-    RunFnFut: Future<Output = HandlerResult<Ret>> + Send,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
 {
     fn retry_policy(mut self, retry_policy: RunRetryPolicy) -> Self {
         self.retry_policy = RetryPolicy::Exponential {
@@ -1019,123 +1172,94 @@ where
 
 impl<Run, Ret, RunFnFut> Future for RunFutureImpl<Run, Ret, RunFnFut>
 where
-    Run: RunClosure<Fut = RunFnFut, Output = Ret> + Send,
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
     Ret: Serialize + Deserialize,
-    RunFnFut: Future<Output = HandlerResult<Ret>> + Send,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
 {
-    type Output = Result<Result<Ret, TerminalError>, Error>;
+    type Output = Result<Ret, TerminalError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
+        let this = self.get_mut();
+        assert!(!this.completed, "ctx.run() future polled after completion");
+        let handle = this.handle();
 
-        loop {
-            match this.state.as_mut().project() {
-                RunStateProj::New { ctx, closure, .. } => {
-                    let ctx = ctx
-                        .take()
-                        .expect("Future should not be polled after returning Poll::Ready");
-                    let closure = closure
-                        .take()
-                        .expect("Future should not be polled after returning Poll::Ready");
-                    let mut inner_ctx = must_lock!(ctx);
+        if this.cancelled {
+            // The invocation got cancelled while the closure was executing:
+            // let it complete and propose its result, before returning the cancellation.
+            this.poll_closure(cx);
+            if matches!(this.closure, RunClosureState::Executing { .. }) {
+                return Poll::Pending;
+            }
+            this.completed = true;
+            return Poll::Ready(Err(cancelled_failure().into()));
+        }
 
-                    let RunHandle { handle, .. } = inner_ctx
-                        .vm
-                        .sys_run(this.name.to_owned())
-                        .map_err(ErrorInner::from)?;
+        let mut await_loop = this
+            .await_loop
+            .take()
+            .unwrap_or_else(|| AwaitLoop::single(Arc::clone(&this.ctx.inner), handle));
+        let res = match await_loop.poll_await(cx, |cx| this.poll_closure(cx)) {
+            Poll::Pending => {
+                this.await_loop = Some(await_loop);
+                return Poll::Pending;
+            }
+            Poll::Ready(res) => res,
+        };
 
-                    // TODO this is a mitigation for https://github.com/restatedev/sdk-rust/issues/72
-                    // Should be removed once we correctly support run async
-                    let b = inner_ctx.vm.take_output();
-                    if !b.is_empty() && !inner_ctx.write.send(b) {
-                        return Poll::Ready(Err(ErrorInner::Suspended.into()));
-                    }
-
-                    // Now we do progress once to check whether this closure should be executed or not.
-                    match inner_ctx.vm.do_await(UnresolvedFuture::Single(handle)) {
-                        Ok(AwaitResponse::ExecuteRun(handle_to_run)) => {
-                            // In case it returns ExecuteRun, it must be the handle we just gave it,
-                            // and it means we need to execute the closure
-                            assert_eq!(handle, handle_to_run);
-
-                            drop(inner_ctx);
-                            this.state.set(RunState::ClosureRunning {
-                                ctx: Some(ctx),
-                                handle,
-                                start_time: Instant::now(),
-                                closure_fut: closure.run(),
-                            });
-                        }
-                        Ok(AwaitResponse::CancelSignalReceived) => {
-                            drop(inner_ctx);
-                            // Got cancellation!
-                            this.state.set(RunState::WaitingResultFut {
-                                result_fut: async {
-                                    Ok(Err(TerminalError::from(TerminalFailure {
-                                        code: 409,
-                                        message: "cancelled".to_string(),
-                                        metadata: vec![],
-                                    })))
-                                }
-                                .boxed(),
-                            })
-                        }
-                        _ => {
-                            drop(inner_ctx);
-                            // In all the other cases, just move on waiting the result,
-                            // the poll future state will take care of doing whatever needs to be done here,
-                            // that is propagating state machine error, or result, or whatever
-                            this.state.set(RunState::WaitingResultFut {
-                                result_fut: Self::boxed_result_fut(Arc::clone(&ctx), handle),
-                            })
-                        }
-                    }
+        let res = match res {
+            Ok(AwaitOutcome::Completed(_)) => this.take_result(handle),
+            Ok(AwaitOutcome::Cancelled) => {
+                if matches!(this.closure, RunClosureState::Executing { .. }) {
+                    this.cancelled = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
-                RunStateProj::ClosureRunning {
-                    ctx,
-                    handle,
-                    start_time,
-                    closure_fut,
-                } => {
-                    let res = match ready!(closure_fut.poll(cx)) {
-                        Ok(t) => RunExitResult::Success(Ret::serialize(&t).map_err(|e| {
-                            ErrorInner::Serialization {
-                                syscall: "run",
-                                err: Box::new(e),
-                            }
-                        })?),
-                        Err(e) => match e.0 {
-                            HandlerErrorInner::Retryable(err) => RunExitResult::RetryableFailure {
-                                attempt_duration: start_time.elapsed(),
-                                error: CoreError::new(500u16, err.to_string()),
-                            },
-                            HandlerErrorInner::Terminal(t) => {
-                                RunExitResult::TerminalFailure(TerminalError(t).into())
-                            }
-                        },
-                    };
+                Ok(Err(cancelled_failure().into()))
+            }
+            Err(e) => Err(e.into()),
+        };
+        match res {
+            Ok(r) => {
+                this.completed = true;
+                Poll::Ready(r)
+            }
+            Err(e) => {
+                this.ctx.fail(e);
 
-                    let ctx = ctx
-                        .take()
-                        .expect("Future should not be polled after returning Poll::Ready");
-                    let handle = *handle;
-
-                    let _ = {
-                        must_lock!(ctx).vm.propose_run_completion(
-                            handle,
-                            res,
-                            mem::take(this.retry_policy),
-                        )
-                    };
-
-                    this.state.set(RunState::WaitingResultFut {
-                        result_fut: Self::boxed_result_fut(Arc::clone(&ctx), handle),
-                    });
-                }
-                RunStateProj::WaitingResultFut { result_fut } => return result_fut.poll_unpin(cx),
+                // Here is the secret sauce. This will immediately cause the whole future chain to be polled,
+                //  but the poll here will be intercepted by HandlerStateAwareFuture
+                cx.waker().wake_by_ref();
+                Poll::Pending
             }
         }
     }
+}
+
+impl<Run, Ret, RunFnFut> SealedDurableFuture for RunFutureImpl<Run, Ret, RunFnFut>
+where
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
+    Ret: Serialize + Deserialize,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
+{
+    fn inner_context(&self) -> ContextInternal {
+        self.ctx.clone()
+    }
+
+    fn handle(&self) -> NotificationHandle {
+        RunFutureImpl::handle(self)
+    }
+
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.get_mut().poll_closure(cx)
+    }
+}
+
+impl<Run, Ret, RunFnFut> DurableFuture for RunFutureImpl<Run, Ret, RunFnFut>
+where
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
+    Ret: Serialize + Deserialize,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
+{
 }
 
 pin_project! {
@@ -1242,9 +1366,37 @@ impl Error {
     }
 }
 
+fn cancelled_failure() -> TerminalFailure {
+    TerminalFailure {
+        code: 409,
+        message: "cancelled".to_string(),
+        metadata: vec![],
+    }
+}
+
+fn take_notification(
+    ctx: &Mutex<ContextInternalInner>,
+    handle: NotificationHandle,
+) -> Result<Value, Error> {
+    match must_lock!(ctx).vm.take_notification(handle) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            panic!("This is not supposed to happen, handle was flagged as completed")
+        }
+        Err(e) => Err(ErrorInner::from(e).into()),
+    }
+}
+
 fn get_async_result(
     ctx: Arc<Mutex<ContextInternalInner>>,
     handle: NotificationHandle,
 ) -> impl Future<Output = Result<Value, Error>> + Send {
-    VmAsyncResultPollFuture::new(ctx, handle).map_err(Error::from)
+    let mut await_loop = AwaitLoop::single(Arc::clone(&ctx), handle);
+    poll_fn(move |cx| {
+        Poll::Ready(match ready!(await_loop.poll_await(cx, |_| false)) {
+            Ok(AwaitOutcome::Completed(_)) => take_notification(&ctx, handle),
+            Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
+            Err(e) => Err(e.into()),
+        })
+    })
 }

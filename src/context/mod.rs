@@ -959,13 +959,42 @@ pub trait ContextSideEffects<'ctx>: private::SealedContext<'ctx> {
     /// If you set a maximum number of attempts, then the `ctx.run` block will fail with a [TerminalError] once the retries are exhausted.
     /// Have a look at the [Sagas guide](https://docs.restate.dev/guides/sagas) to learn how to undo previous actions of the handler to keep the system in a consistent state.
     ///
-    /// **Caution: Immediately await journaled actions:**
-    /// Always immediately await `ctx.run`, before doing any other context calls.
-    /// If not, you might bump into non-determinism errors during replay,
-    /// because the journaled result can get interleaved with the other context calls in the journal in a non-deterministic way.
+    /// The closure is executed lazily, only once the returned future is awaited.
+    ///
+    /// The returned future is a [`DurableFuture`]: to execute several `ctx.run` closures concurrently,
+    /// combine their futures with [`select!`](crate::select) or [`DurableFuturesUnordered`].
+    /// All the closures of the combined futures are executed concurrently while awaiting the combinator:
+    /// ```rust,no_run
+    /// # use restate_sdk::prelude::*;
+    /// # async fn handle(ctx: Context<'_>) -> Result<(), HandlerError> {
+    /// let mut runs = DurableFuturesUnordered::new();
+    /// for url in ["https://example.com/a", "https://example.com/b"] {
+    ///     runs.push(ctx.run(move || fetch(url)).name(url));
+    /// }
+    /// while let Some((_index, result)) = runs.next().await? {
+    ///     let _body = result?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// # async fn fetch(url: &str) -> Result<String, HandlerError> {
+    /// # Ok(url.to_string())
+    /// # }
+    /// ```
+    ///
+    /// **Caution: Await only one Restate future at a time:**
+    /// User code can await only one Restate future at a time, and the handler fails otherwise.
+    /// Don't use generic combinators such as `tokio::join!` or `futures::future::join_all` with Restate futures,
+    /// use [`select!`](crate::select) or [`DurableFuturesUnordered`] instead.
+    ///
+    /// The closure is owned by the returned future: dropping the future drops the closure as well.
+    /// If you keep the future around without awaiting it (e.g. it lost a `select!` you passed it to by reference),
+    /// its closure is paused, and resumes the next time the future is awaited.
     ///
     #[must_use]
-    fn run<R, F, T>(&self, run_closure: R) -> impl RunFuture<Result<T, TerminalError>> + 'ctx
+    fn run<R, F, T>(
+        &self,
+        run_closure: R,
+    ) -> impl RunFuture<Result<T, TerminalError>> + DurableFuture + 'ctx
     where
         R: RunClosure<Fut = F, Output = T> + Send + 'ctx,
         F: Future<Output = HandlerResult<T>> + Send + 'ctx,
@@ -1233,9 +1262,30 @@ impl<'a, O> macro_support::SealedDurableFuture
     fn handle(&self) -> restate_sdk_shared_core::NotificationHandle {
         (**self).handle()
     }
+
+    fn poll_run_closure(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> bool {
+        self.get_mut().as_mut().poll_run_closure(cx)
+    }
 }
 
 impl<'a, O> DurableFuture for std::pin::Pin<Box<dyn DurableFuture<Output = O> + Send + 'a>> {}
+
+// Keeps `select! { res = &mut fut => .. }` working, as it did before through auto-deref.
+impl<F: macro_support::SealedDurableFuture + Unpin + ?Sized> macro_support::SealedDurableFuture
+    for &mut F
+{
+    fn inner_context(&self) -> ContextInternal {
+        (**self).inner_context()
+    }
+
+    fn handle(&self) -> restate_sdk_shared_core::NotificationHandle {
+        (**self).handle()
+    }
+
+    fn poll_run_closure(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> bool {
+        std::pin::Pin::new(&mut **self.get_mut()).poll_run_closure(cx)
+    }
+}
 
 pub(crate) mod private {
     use super::*;

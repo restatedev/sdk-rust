@@ -1,5 +1,6 @@
 use crate::context::DurableFuture;
 use crate::errors::TerminalError;
+use std::pin::Pin;
 
 /// A collection of durable futures that yields results as they complete,
 /// similar to [`futures::stream::FuturesUnordered`].
@@ -51,7 +52,7 @@ use crate::errors::TerminalError;
 /// # }
 /// ```
 pub struct DurableFuturesUnordered<F> {
-    futures: Vec<(usize, F)>,
+    futures: Vec<(usize, Pin<Box<F>>)>,
     next_index: usize,
 }
 
@@ -69,7 +70,7 @@ impl<F> DurableFuturesUnordered<F> {
     pub fn push(&mut self, future: F) -> usize {
         let index = self.next_index;
         self.next_index += 1;
-        self.futures.push((index, future));
+        self.futures.push((index, Box::pin(future)));
         index
     }
 
@@ -92,7 +93,7 @@ impl<F> Default for DurableFuturesUnordered<F> {
 
 impl<F> FromIterator<F> for DurableFuturesUnordered<F> {
     fn from_iter<I: IntoIterator<Item = F>>(iter: I) -> Self {
-        let futures: Vec<_> = iter.into_iter().enumerate().collect();
+        let futures: Vec<_> = iter.into_iter().map(Box::pin).enumerate().collect();
         let next_index = futures.len();
         Self {
             futures,
@@ -115,7 +116,17 @@ impl<F: DurableFuture> DurableFuturesUnordered<F> {
 
         let handles: Vec<_> = self.futures.iter().map(|(_, f)| f.handle()).collect();
         let ctx = self.futures[0].1.inner_context();
-        let pos = ctx.select(handles).await?;
+        let futures = &mut self.futures;
+        // While selecting, execute the ctx.run() closures of the futures, if any.
+        let pos = ctx
+            .select_and_poll_run_closures(handles, |cx| {
+                let mut proposed_run_completion = false;
+                for (_, f) in futures.iter_mut() {
+                    proposed_run_completion |= f.as_mut().poll_run_closure(cx);
+                }
+                proposed_run_completion
+            })
+            .await?;
         let (index, future) = self.futures.swap_remove(pos);
         let output = future.await;
         Ok(Some((index, output)))
