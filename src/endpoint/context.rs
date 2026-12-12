@@ -581,13 +581,51 @@ impl ContextInternal {
         &self,
         invocation_id: String,
     ) -> impl DurableFuture<Output = Result<T, TerminalError>> + Send + use<T> {
+        self.attach(Ok(AttachInvocationTarget::InvocationId(invocation_id)))
+    }
+
+    /// Attach to the invocation a request made with an idempotency key, awaiting its output.
+    /// It never creates an invocation.
+    pub fn attach_request<T: Deserialize + 'static>(
+        &self,
+        request_target: RequestTarget,
+        idempotency_key: Option<String>,
+        scope: Option<String>,
+    ) -> impl DurableFuture<Output = Result<T, TerminalError>> + Send + use<T> {
+        let target = match idempotency_key {
+            Some(idempotency_key) => {
+                let (service_name, service_key, handler_name) = match request_target {
+                    RequestTarget::Service { name, handler } => (name, None, handler),
+                    RequestTarget::Object { name, key, handler }
+                    | RequestTarget::Workflow { name, key, handler } => (name, Some(key), handler),
+                };
+                Ok(AttachInvocationTarget::IdempotencyId {
+                    service_name,
+                    service_key,
+                    handler_name,
+                    idempotency_key,
+                    scope,
+                })
+            }
+            None => Err(CoreError::new(
+                500u16,
+                format!(
+                    "cannot attach to a request to {request_target} without an idempotency key"
+                ),
+            )),
+        };
+        self.attach(target)
+    }
+
+    fn attach<T: Deserialize + 'static>(
+        &self,
+        target: Result<AttachInvocationTarget, CoreError>,
+    ) -> impl DurableFuture<Output = Result<T, TerminalError>> + Send + use<T> {
         let mut inner_lock = must_lock!(self.inner);
         let handle = unwrap_or_trap_durable_future!(
             self,
             inner_lock,
-            inner_lock
-                .vm
-                .sys_attach_invocation(AttachInvocationTarget::InvocationId(invocation_id))
+            target.and_then(|target| inner_lock.vm.sys_attach_invocation(target))
         );
         inner_lock.maybe_flip_span_replaying_field();
         drop(inner_lock);
