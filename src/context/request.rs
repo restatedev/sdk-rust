@@ -164,6 +164,25 @@ impl<'a, Req, Res> Request<'a, Req, Res> {
         )
     }
 
+    /// Attach to the invocation this request made earlier, by its target, its
+    /// [idempotency key][Request::idempotency_key] and its [scope][Request::scope], and
+    /// return a future that resolves with its output.
+    ///
+    /// Nothing is sent, and no invocation is created: the request body and headers are
+    /// not used. This re-attaches to a request whose invocation id was never stored, for
+    /// example after the caller's own invocation was retried or restarted.
+    ///
+    /// If Restate has no invocation for the key (none was made, or its idempotency
+    /// retention has passed), the future fails with a [`TerminalError`] with code 404.
+    /// The request must have an idempotency key; without one, the invocation fails.
+    pub fn attach(self) -> impl DurableFuture<Output = Result<Res, TerminalError>> + Send
+    where
+        Res: Deserialize + 'static,
+    {
+        self.ctx
+            .attach_request(self.request_target, self.idempotency_key, self.scope)
+    }
+
     /// Schedule the request to the service, without waiting for the response.
     ///
     /// Same as [`Request::send`], but the invocation is executed after the given `delay`.
