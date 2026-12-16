@@ -109,12 +109,20 @@ fn encode(msg: &impl RestateEncodableMessage) -> Bytes {
     Encoder::new(VERSION).encode(msg)
 }
 
-/// Runs one invocation through the endpoint, and returns the messages it sent back.
+/// Runs one invocation through an endpoint with the codec, and returns the messages it sent back.
 async fn invoke(handler: &str, journal: Vec<Bytes>) -> Vec<RawMessage> {
     let endpoint = Endpoint::builder()
         .bind(Codec)
         .journal_value_codec(PrefixCodec)
         .build();
+    invoke_endpoint(endpoint, handler, journal).await
+}
+
+async fn invoke_endpoint(
+    endpoint: Endpoint,
+    handler: &str,
+    journal: Vec<Bytes>,
+) -> Vec<RawMessage> {
     let request = http::Request::builder()
         .method("POST")
         .uri(format!("/invoke/Codec/{handler}"))
@@ -348,5 +356,45 @@ async fn empty_values_go_through_the_codec() {
     assert_eq!(
         output(&messages),
         output_command_message::Result::Value(Value { content: enc("") })
+    );
+}
+
+#[tokio::test]
+async fn input_deserialization_failure_after_decode_is_terminal() {
+    let messages = invoke(
+        "echo",
+        vec![encode(&start(1, None)), encode(&input(enc("not json")))],
+    )
+    .await;
+
+    let output_command_message::Result::Failure(failure) = output(&messages) else {
+        panic!("expected a failure output");
+    };
+    assert_eq!(failure.code, 400);
+    assert!(failure.message.starts_with("Cannot decode input payload"));
+}
+
+#[tokio::test]
+async fn without_codec_values_are_unchanged() {
+    let endpoint = Endpoint::builder().bind(Codec).build();
+    let messages = invoke_endpoint(
+        endpoint,
+        "state",
+        vec![
+            encode(&start(1, Some(Bytes::from_static(b"\"old\"")))),
+            encode(&input(Bytes::from_static(b"\"new\""))),
+        ],
+    )
+    .await;
+
+    let set_state = find(&messages, MessageType::SetStateCommand)
+        .decode_to::<SetStateCommandMessage>(0)
+        .unwrap();
+    assert_eq!(set_state.value.unwrap().content, "\"new\"");
+    assert_eq!(
+        output(&messages),
+        output_command_message::Result::Value(Value {
+            content: Bytes::from_static(b"\"old+new\"")
+        })
     );
 }

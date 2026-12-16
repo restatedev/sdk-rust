@@ -1719,11 +1719,19 @@ async fn journal_value_codec_encodes_requests_and_decodes_call_attach_and_output
     let handle = response.invocation_handle();
     assert_eq!(response.into_body().unwrap(), "called");
 
-    capture.respond(raw_response(
-        StatusCode::OK,
-        br#"enc:"attached""#.as_slice(),
-    ));
-    assert_eq!(handle.attach().await.unwrap().into_body(), "attached");
+    let mut attach_response = raw_response(StatusCode::OK, br#"enc:"attached""#.as_slice());
+    attach_response
+        .headers_mut()
+        .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("14"));
+    capture.respond(attach_response);
+    let attached = handle.attach().await.unwrap();
+    // The server's length is the encoded one, so it's dropped.
+    assert!(
+        !attached
+            .headers()
+            .contains_key(http::header::CONTENT_LENGTH)
+    );
+    assert_eq!(attached.into_body(), "attached");
 
     capture.respond(raw_response(StatusCode::OK, br#"enc:"ready""#.as_slice()));
     assert_eq!(
@@ -1761,6 +1769,19 @@ async fn journal_value_codec_decodes_only_ok_responses() {
     let error = expect_error(request().call().await.unwrap().into_body());
     assert!(matches!(error, ClientError::Status { .. }));
     assert_preserved_response(error, StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+
+    // Attach and output decode the same way.
+    let handle = client.invocation_handle::<String>("inv");
+    capture.respond(raw_response(StatusCode::OK, br#""plain""#.as_slice()));
+    assert!(matches!(
+        expect_error(handle.attach().await),
+        ClientError::PayloadDecode { .. }
+    ));
+    capture.respond(raw_response(StatusCode::OK, br#""plain""#.as_slice()));
+    assert!(matches!(
+        expect_error(handle.output().await),
+        ClientError::PayloadDecode { .. }
+    ));
 }
 
 #[tokio::test]

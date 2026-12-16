@@ -12,8 +12,9 @@ use std::future::Future;
 /// Transforms journal values: [`encode`](Self::encode) runs after serialization, and
 /// [`decode`](Self::decode) runs before deserialization.
 ///
-/// It applies to handler input and output, state, call and send parameters, `ctx.run` results,
-/// awakeables, signals and promises. It doesn't apply to failures, headers or state keys.
+/// It applies to handler input and output, state, call parameters and results, send parameters,
+/// `ctx.run` results, awakeables, signals and promises. It doesn't apply to failures, headers or
+/// state keys.
 ///
 /// Register it on the endpoint with [`Builder::journal_value_codec`], and on the ingress client
 /// with [`ClientBuilder::journal_value_codec`].

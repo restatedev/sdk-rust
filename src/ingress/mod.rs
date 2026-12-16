@@ -50,7 +50,7 @@ pub use crate::context::RequestTarget;
 use crate::endpoint::BoxedJournalValueCodec;
 use crate::serde::{Deserialize, PayloadMetadata, Serialize};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, InvalidHeaderValue};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, InvalidHeaderValue};
 use http::uri::PathAndQuery;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse,
@@ -299,7 +299,12 @@ impl<E: RequestExecutor> Client<E> {
             return Ok(response);
         }
         match codec.decode(response.body().clone()).await {
-            Ok(body) => Ok(response.map(|_| body)),
+            Ok(body) => {
+                let mut response = response.map(|_| body);
+                // The server's length is the encoded one.
+                response.headers_mut().remove(CONTENT_LENGTH);
+                Ok(response)
+            }
             Err(source) => Err(ClientError::PayloadDecode {
                 source,
                 response: Box::new(response),
