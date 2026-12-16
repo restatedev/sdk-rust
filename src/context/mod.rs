@@ -1223,7 +1223,7 @@ impl<'ctx, CTX: private::SealedContext<'ctx> + private::SealedCanUsePromises> Co
 /// The [`map`](DurableFuture::map)/[`map_ok`](DurableFuture::map_ok)/[`map_err`](DurableFuture::map_err)
 /// combinators transform the output while keeping the result a [`DurableFuture`], so it can still be
 /// used in combinators.
-pub trait DurableFuture: Future + macro_support::SealedDurableFuture {
+pub trait DurableFuture: Future + private::SealedDurableFuture {
     /// Map the output of this durable future.
     fn map<U, M>(self, mapper: M) -> MapDurableFuture<Self, M>
     where
@@ -1252,7 +1252,7 @@ pub trait DurableFuture: Future + macro_support::SealedDurableFuture {
     }
 }
 
-impl<'a, O> macro_support::SealedDurableFuture
+impl<'a, O> private::SealedDurableFuture
     for std::pin::Pin<Box<dyn DurableFuture<Output = O> + Send + 'a>>
 {
     fn inner_context(&self) -> ContextInternal {
@@ -1271,9 +1271,7 @@ impl<'a, O> macro_support::SealedDurableFuture
 impl<'a, O> DurableFuture for std::pin::Pin<Box<dyn DurableFuture<Output = O> + Send + 'a>> {}
 
 // Keeps `select! { res = &mut fut => .. }` working, as it did before through auto-deref.
-impl<F: macro_support::SealedDurableFuture + Unpin + ?Sized> macro_support::SealedDurableFuture
-    for &mut F
-{
+impl<F: private::SealedDurableFuture + Unpin + ?Sized> private::SealedDurableFuture for &mut F {
     fn inner_context(&self) -> ContextInternal {
         (**self).inner_context()
     }
@@ -1289,6 +1287,25 @@ impl<F: macro_support::SealedDurableFuture + Unpin + ?Sized> macro_support::Seal
 
 pub(crate) mod private {
     use super::*;
+    use restate_sdk_shared_core::NotificationHandle;
+    use std::pin::Pin;
+    use std::task;
+
+    /// Sealed part of [`DurableFuture`], used by the Restate combinators.
+    pub trait SealedDurableFuture {
+        fn inner_context(&self) -> ContextInternal;
+        fn handle(&self) -> NotificationHandle;
+
+        /// Polls the `ctx.run()` closure backing this future, if any, starting it if the VM asked to
+        /// execute it. Returns true if the closure completed, and its result was proposed.
+        ///
+        /// Used by the Restate combinators to execute the run closures of the awaited futures
+        /// concurrently.
+        fn poll_run_closure(self: Pin<&mut Self>, _cx: &mut task::Context<'_>) -> bool {
+            false
+        }
+    }
+
     pub trait SealedContext<'ctx> {
         fn inner_context(&self) -> &'ctx ContextInternal;
 

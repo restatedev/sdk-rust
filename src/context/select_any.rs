@@ -114,18 +114,10 @@ impl<F: DurableFuture> DurableFuturesUnordered<F> {
             return Ok(None);
         }
 
-        let handles: Vec<_> = self.futures.iter().map(|(_, f)| f.handle()).collect();
         let ctx = self.futures[0].1.inner_context();
-        let futures = &mut self.futures;
         // While selecting, execute the ctx.run() closures of the futures, if any.
         let pos = ctx
-            .select_and_poll_run_closures(handles, |cx| {
-                let mut proposed_run_completion = false;
-                for (_, f) in futures.iter_mut() {
-                    proposed_run_completion |= f.as_mut().poll_run_closure(cx);
-                }
-                proposed_run_completion
-            })
+            .select(self.futures.iter_mut().map(|(_, f)| f.as_mut()).collect())
             .await?;
         let (index, future) = self.futures.swap_remove(pos);
         let output = future.await;

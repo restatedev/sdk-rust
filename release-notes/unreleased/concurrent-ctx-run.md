@@ -47,5 +47,6 @@ replay (#134). It now fails loudly instead.
   macro imports `DurableFuture`), calls such as `ctx.run(..).map_ok(..)` become ambiguous (E0034).
   Use fully qualified syntax, e.g. `TryFutureExt::map_ok(ctx.run(..), ..)`.
 - The internal `ContextInternal::select` method was removed: it couldn't execute `ctx.run()`
-  closures. Use `select!` or `DurableFuturesUnordered`.
+  closures. Use `select!` or `DurableFuturesUnordered`. The internal
+  `context::macro_support::SealedDurableFuture` trait is now sealed, and can't be named anymore.
 - `restate-sdk-shared-core` is bumped to `8.7.4`.

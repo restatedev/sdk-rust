@@ -1,6 +1,8 @@
+use crate::context::private::SealedDurableFuture;
 use crate::endpoint::ErrorInner;
 use crate::endpoint::context::{ContextInternalInner, must_lock};
 use restate_sdk_shared_core::{AwaitResponse, Error as CoreError, UnresolvedFuture, VM};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -37,8 +39,8 @@ enum State {
 ///
 /// `ctx.run()` closures are executed lazily: the VM asks to execute them (`ExecuteRun`) only when
 /// they're part of the awaited future. Because the closures are owned by the run futures, the
-/// owner of the `AwaitLoop` passes a `poll_run_closures` function, which polls the run closures
-/// of the awaited futures and returns `true` if any of them completed (proposing its result).
+/// owner of the `AwaitLoop` passes the awaited futures on each poll, and the loop polls their run
+/// closures with [`SealedDurableFuture::poll_run_closure`].
 pub(crate) struct AwaitLoop {
     ctx: Arc<Mutex<ContextInternalInner>>,
     future: UnresolvedFuture,
@@ -54,10 +56,10 @@ impl AwaitLoop {
         }
     }
 
-    pub(crate) fn poll_await(
+    pub(crate) fn poll_await<F: SealedDurableFuture + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
-        mut poll_run_closures: impl FnMut(&mut Context<'_>) -> bool,
+        futures: &mut [Pin<&mut F>],
     ) -> Poll<Result<AwaitOutcome, ErrorInner>> {
         match self.state {
             State::Init => {
@@ -73,21 +75,24 @@ impl AwaitLoop {
             State::Done => panic!("AwaitLoop polled after completion"),
         }
 
-        let res = self.poll_loop(cx, &mut poll_run_closures);
+        let res = self.poll_loop(cx, futures);
         if res.is_ready() {
             self.release();
         }
         res
     }
 
-    fn poll_loop(
+    fn poll_loop<F: SealedDurableFuture + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
-        poll_run_closures: &mut impl FnMut(&mut Context<'_>) -> bool,
+        futures: &mut [Pin<&mut F>],
     ) -> Poll<Result<AwaitOutcome, ErrorInner>> {
         loop {
             // Run closures are polled without holding the lock.
-            let proposed_run_completion = poll_run_closures(cx);
+            let mut proposed_run_completion = false;
+            for fut in futures.iter_mut() {
+                proposed_run_completion |= fut.as_mut().poll_run_closure(cx);
+            }
 
             let mut inner = must_lock!(self.ctx);
 

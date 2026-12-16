@@ -46,7 +46,7 @@ where
     }
 }
 
-impl<F> crate::context::macro_support::SealedDurableFuture for DurableFutureImpl<F> {
+impl<F> crate::context::private::SealedDurableFuture for DurableFutureImpl<F> {
     fn inner_context(&self) -> ContextInternal {
         self.ctx.clone()
     }

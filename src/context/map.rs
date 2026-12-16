@@ -1,5 +1,5 @@
 use crate::context::DurableFuture;
-use crate::context::macro_support::SealedDurableFuture;
+use crate::context::private::SealedDurableFuture;
 use crate::endpoint::ContextInternal;
 use crate::errors::TerminalError;
 use pin_project_lite::pin_project;

@@ -1,4 +1,4 @@
-use crate::context::macro_support::SealedDurableFuture;
+use crate::context::private::SealedDurableFuture;
 use crate::context::{
     CallFuture, DurableFuture, InvocationHandle, Request, RequestTarget, RunClosure, RunFuture,
     RunRetryPolicy, SendHandle,
@@ -386,19 +386,17 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
     }
 
-    /// Awaits the first completed of `handles`, returning its index. `poll_run_closures` polls the
-    /// `ctx.run()` closures of the selected futures (see
-    /// [`SealedDurableFuture::poll_run_closure`]), so they can be executed concurrently while
-    /// awaiting. Used by [`crate::select!`] and [`crate::context::DurableFuturesUnordered`].
-    #[doc(hidden)]
-    pub fn select_and_poll_run_closures<P>(
+    /// Awaits the first completed of `futures`, returning its index. While awaiting, the
+    /// `ctx.run()` closures of the futures, if any, are executed concurrently.
+    /// Used by [`crate::select!`] and [`crate::context::DurableFuturesUnordered`].
+    pub(crate) fn select<'a, F>(
         &self,
-        handles: Vec<NotificationHandle>,
-        mut poll_run_closures: P,
-    ) -> impl Future<Output = Result<usize, TerminalError>> + use<P>
+        mut futures: Vec<Pin<&'a mut F>>,
+    ) -> impl Future<Output = Result<usize, TerminalError>> + use<'a, F>
     where
-        P: FnMut(&mut Context<'_>) -> bool,
+        F: SealedDurableFuture + ?Sized + 'a,
     {
+        let handles: Vec<_> = futures.iter().map(|f| f.handle()).collect();
         let ctx = Arc::clone(&self.inner);
         let mut await_loop = AwaitLoop::new(
             Arc::clone(&ctx),
@@ -413,19 +411,17 @@ impl ContextInternal {
         InterceptErrorFuture::new(
             self.clone(),
             poll_fn(move |cx| {
-                Poll::Ready(
-                    match ready!(await_loop.poll_await(cx, &mut poll_run_closures)) {
-                        Ok(AwaitOutcome::Completed) => {
-                            let inner = must_lock!(ctx);
-                            Ok(Ok(handles
-                                .iter()
-                                .position(|h| inner.vm.is_completed(*h))
-                                .expect("do_await returned AnyCompleted, but none of the selected handles is completed")))
-                        }
-                        Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
-                        Err(e) => Err(Error::from(e)),
-                    },
-                )
+                Poll::Ready(match ready!(await_loop.poll_await(cx, &mut futures)) {
+                    Ok(AwaitOutcome::Completed) => {
+                        let inner = must_lock!(ctx);
+                        Ok(Ok(handles
+                            .iter()
+                            .position(|h| inner.vm.is_completed(*h))
+                            .expect("do_await returned AnyCompleted, but none of the selected handles is completed")))
+                    }
+                    Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
+                    Err(e) => Err(Error::from(e)),
+                })
             }),
         )
     }
@@ -1207,7 +1203,7 @@ where
             .await_loop
             .take()
             .unwrap_or_else(|| AwaitLoop::new(Arc::clone(&this.ctx.inner), handle.into()));
-        let res = match await_loop.poll_await(cx, |cx| this.poll_closure(cx)) {
+        let res = match await_loop.poll_await(cx, &mut [Pin::new(&mut *this)]) {
             Poll::Pending => {
                 this.await_loop = Some(await_loop);
                 return Poll::Pending;
@@ -1330,7 +1326,7 @@ where
     }
 }
 
-impl<InvIdFut, ResultFut> crate::context::macro_support::SealedDurableFuture
+impl<InvIdFut, ResultFut> crate::context::private::SealedDurableFuture
     for CallFutureImpl<InvIdFut, ResultFut>
 where
     InvIdFut: Future,
@@ -1402,10 +1398,13 @@ fn get_async_result(
 ) -> impl Future<Output = Result<Value, Error>> + Send {
     let mut await_loop = AwaitLoop::new(Arc::clone(&ctx), handle.into());
     poll_fn(move |cx| {
-        Poll::Ready(match ready!(await_loop.poll_await(cx, |_| false)) {
-            Ok(AwaitOutcome::Completed) => take_notification(&ctx, handle),
-            Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
-            Err(e) => Err(e.into()),
-        })
+        // No run closures to poll.
+        Poll::Ready(
+            match ready!(await_loop.poll_await::<dyn SealedDurableFuture>(cx, &mut [])) {
+                Ok(AwaitOutcome::Completed) => take_notification(&ctx, handle),
+                Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
+                Err(e) => Err(e.into()),
+            },
+        )
     })
 }
