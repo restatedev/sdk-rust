@@ -49,7 +49,7 @@ required-features = ["http_server"]
 
 [[example]]
 name = "kms_codec"
-path = "examples/kms_codec.rs"
+path = "examples/kms_codec/main.rs"
 required-features = ["http_server", "reqwest-client"]
 
 [[example]]
