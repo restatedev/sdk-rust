@@ -66,7 +66,8 @@ impl Error {
             | ErrorInner::Deserialization { .. }
             | ErrorInner::Serialization { .. }
             | ErrorInner::HandlerResult { .. }
-            | ErrorInner::InputDrain(_) => 500,
+            | ErrorInner::InputDrain(_)
+            | ErrorInner::ConcurrentAwait => 500,
             ErrorInner::FieldRequiresMinimumVersion { .. } => 500,
             ErrorInner::BadDiscoveryVersion(_) => 415,
             ErrorInner::Header { .. } | ErrorInner::BadPath { .. } => 400,
@@ -123,6 +124,10 @@ pub(crate) enum ErrorInner {
     },
     #[error("Error while draining the input stream: {0}")]
     InputDrain(BoxError),
+    #[error(
+        "Awaiting more than one Restate future at the same time is not supported, user code can await only one Restate future at a time. To await several Restate futures concurrently (including ctx.run() closures), use the restate_sdk::select! macro or restate_sdk::context::DurableFuturesUnordered, rather than combinators such as tokio::join!, futures::join_all or futures::FuturesUnordered. This also happens when a Restate future was polled (e.g. through tokio::time::timeout or tokio::select! over a &mut reference) and then kept around without completing: await it to completion or drop it, before awaiting other Restate futures"
+    )]
+    ConcurrentAwait,
 }
 
 impl From<CoreError> for Error {

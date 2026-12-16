@@ -70,16 +70,14 @@ macro_rules! select {
         ; $else:expr
     }) => {{
         use $crate::context::DurableFuture;
-        use $crate::context::macro_support::SealedDurableFuture;
 
-        let futures_init = ($( $fut, )+);
-        let handles = vec![$(
-            $crate::count_field!(futures_init.$($skip)*).handle()
-        ,)+];
-        let inner_context = futures_init.0.inner_context();
-        let select_fut = inner_context.select(handles);
+        let mut futures_init = ($( ::core::pin::pin!($fut), )+);
+        // While selecting, execute the ctx.run() closures of the selected futures, if any.
+        let selected = $crate::context::macro_support::select(::std::vec![$(
+            $crate::count_field!(futures_init.$($skip)*).as_mut()
+        ,)+]).await;
 
-        match select_fut.await {
+        match selected {
             $(
                 Ok($crate::count!( $($skip)* )) => {
                     match $crate::count_field!(futures_init.$($skip)*).await {

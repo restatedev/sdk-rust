@@ -1,5 +1,5 @@
 use crate::context::DurableFuture;
-use crate::context::macro_support::SealedDurableFuture;
+use crate::context::private::SealedDurableFuture;
 use crate::endpoint::ContextInternal;
 use crate::errors::TerminalError;
 use pin_project_lite::pin_project;
@@ -51,6 +51,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapDurableFuture<F, M> {
 
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
+    }
+
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
     }
 }
 
@@ -105,6 +109,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapOkDurableFuture<F, M>
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
     }
+
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
+    }
 }
 
 impl<F, M, T, U> DurableFuture for MapOkDurableFuture<F, M>
@@ -157,6 +165,10 @@ impl<F: SealedDurableFuture, M> SealedDurableFuture for MapErrDurableFuture<F, M
 
     fn handle(&self) -> NotificationHandle {
         self.fut.handle()
+    }
+
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.project().fut.poll_run_closure(cx)
     }
 }
 
