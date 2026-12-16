@@ -1006,6 +1006,10 @@ impl ContextInternal {
 ///  invocations). It still suspends normally once the inactivity timeout closes the input.
 ///  Once shared-core exposes a way to release an executing run, call it at the end of each await
 ///  for the started but unfinished runs, and when dropping this future.
+///  For dropped runs, an alternative that needs no shared-core change: since there's no async
+///  drop, in `Drop` propose a terminal "cancelled" result for a started but unfinished run (a
+///  synchronous VM call, flushed by the next await or the end of the handler), like sqlx queues
+///  the rollback of a dropped transaction. The run is then journaled as failed.
 struct RunFutureImpl<Run, Ret, RunFnFut> {
     run: RunCommand<Run, Ret, RunFnFut>,
     state: RunFutureState,
