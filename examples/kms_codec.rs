@@ -3,7 +3,7 @@
 //! Journal values (handler input and output, state, `ctx.run` results, call parameters, awakeable,
 //! signal and promise values) go through a [`JournalValueCodec`]. This one encrypts each value
 //! with AES-256-GCM under a data encryption key (DEK), which is itself encrypted ("wrapped") by a
-//! KMS key. Keys, names, headers and error messages stay in plain text.
+//! KMS key. Keys, names, headers, error messages and empty handler input stay in plain text.
 //!
 //! Values use the RTv1 format of the TypeScript
 //! [journal-encryption](https://github.com/restatedev/journal-encryption) library, so they can be
