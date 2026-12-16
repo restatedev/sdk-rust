@@ -297,11 +297,28 @@ impl ContextInternal {
         &self,
         handle: NotificationHandle,
     ) -> impl Future<Output = Result<Value, Error>> + Send + use<> {
-        get_async_result(
-            Arc::clone(&self.inner),
-            handle,
-            self.journal_value_codec.clone(),
-        )
+        let ctx = Arc::clone(&self.inner);
+        let journal_value_codec = self.journal_value_codec.clone();
+        let mut await_loop = AwaitLoop::new(Arc::clone(&ctx), handle.into());
+        let value_future = poll_fn(move |cx| {
+            // No run closures to poll.
+            Poll::Ready(
+                match ready!(await_loop.poll_await::<dyn SealedDurableFuture>(cx, &mut [])) {
+                    Ok(AwaitOutcome::Completed) => must_take_notification(&ctx, handle),
+                    Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
+                    Err(e) => Err(e.into()),
+                },
+            )
+        });
+        async move {
+            // The await loop is done here, so decoding doesn't hold the await slot.
+            match value_future.await? {
+                Value::Success(value) => decode_journal_value(journal_value_codec, value)
+                    .await
+                    .map(Value::Success),
+                value => Ok(value),
+            }
+        }
     }
 
     pub fn service_name(&self) -> &str {
@@ -1526,33 +1543,6 @@ fn must_take_notification(
             panic!("This is not supposed to happen, handle was flagged as completed")
         }
         Err(e) => Err(ErrorInner::from(e).into()),
-    }
-}
-
-fn get_async_result(
-    ctx: Arc<Mutex<ContextInternalInner>>,
-    handle: NotificationHandle,
-    journal_value_codec: Option<BoxedJournalValueCodec>,
-) -> impl Future<Output = Result<Value, Error>> + Send {
-    let mut await_loop = AwaitLoop::new(Arc::clone(&ctx), handle.into());
-    let value_future = poll_fn(move |cx| {
-        // No run closures to poll.
-        Poll::Ready(
-            match ready!(await_loop.poll_await::<dyn SealedDurableFuture>(cx, &mut [])) {
-                Ok(AwaitOutcome::Completed) => must_take_notification(&ctx, handle),
-                Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
-                Err(e) => Err(e.into()),
-            },
-        )
-    });
-    async move {
-        // The await loop is done here, so decoding doesn't hold the await slot.
-        match value_future.await? {
-            Value::Success(value) => decode_journal_value(journal_value_codec, value)
-                .await
-                .map(Value::Success),
-            value => Ok(value),
-        }
     }
 }
 
