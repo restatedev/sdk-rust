@@ -180,8 +180,6 @@ schemars = "1.2"
 aes-gcm = "0.10"
 aws-config = "1"
 aws-sdk-kms = "1"
-# Protocol messages, to drive an invocation through the endpoint in tests
-restate-sdk-shared-core = { version = "=8.7.4", features = ["_protocol"] }
 
 [build-dependencies]
 jsonptr = "0.7"
