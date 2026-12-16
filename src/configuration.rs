@@ -57,6 +57,8 @@
 //! | `idempotency_retention` | duration | How long the result of an idempotent invocation is retained for deduplication. |
 //! | `lazy_state` | bool | Load virtual-object K/V state lazily. Bare `lazy_state` is shorthand for `lazy_state = true`. |
 //! | `ingress_private` | bool | Make the service / handler private, i.e. only callable from other handlers, not directly from ingress. |
+//! | `preemptable` | bool | When enabled, Restate may preempt the invocation when idle (e.g. awaiting a call or a signal), suspending it before `inactivity_timeout` expires, in order to free up capacity for other invocations. Disabling preemption keeps the invocation's resources held while it waits, at the cost of capacity for other invocations. On a handler, unset means the service-level setting applies, which defaults to `true`. Bare `preemptable` is shorthand for `preemptable = true`. Supported only with restate-server >= 1.8.2. |
+//! | `metadata(..)` | group | Custom metadata, shown on the Admin API when querying the service / handler definition. Entries are `key = "value"` string literals; use a string literal key for keys that aren't identifiers, e.g. `metadata(team = "payments", "owner.email" = "..")`. |
 //! | [`invocation_retry_policy(..)`](#invocation-retry-policy) | group | The invocation retry policy — see below. |
 //!
 //! Two options are attribute-specific:

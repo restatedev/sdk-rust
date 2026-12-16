@@ -17,6 +17,7 @@ pub struct ServiceOptions {
     pub(crate) journal_retention: Option<Duration>,
     pub(crate) enable_lazy_state: Option<bool>,
     pub(crate) ingress_private: Option<bool>,
+    pub(crate) preemptable: Option<bool>,
     // Retry policy options
     pub(crate) retry_policy_initial_interval: Option<Duration>,
     pub(crate) retry_policy_exponentiation_factor: Option<f64>,
@@ -98,6 +99,17 @@ impl ServiceOptions {
         self
     }
 
+    /// When enabled, Restate may preempt the invocation when idle (e.g. awaiting a call or a signal),
+    /// suspending it before [`inactivity_timeout`](Self::inactivity_timeout) expires, in order to
+    /// free up capacity for other invocations. Disabling preemption keeps this invocation's
+    /// resources held while it waits, at the cost of capacity for other invocations.
+    ///
+    /// *Note*: Supported only with restate-server >= 1.8.2.
+    pub fn preemptable(mut self, preemptable: bool) -> Self {
+        self.preemptable = Some(preemptable);
+        self
+    }
+
     /// Custom metadata of this service definition. This metadata is shown on the Admin API when querying the service definition.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
@@ -170,6 +182,7 @@ pub struct HandlerOptions {
     pub(crate) workflow_retention: Option<Duration>,
     pub(crate) journal_retention: Option<Duration>,
     pub(crate) ingress_private: Option<bool>,
+    pub(crate) preemptable: Option<bool>,
     pub(crate) enable_lazy_state: Option<bool>,
     // Retry policy options
     pub(crate) retry_policy_initial_interval: Option<Duration>,
@@ -242,6 +255,20 @@ impl HandlerOptions {
     /// but only from other services.
     pub fn ingress_private(mut self, private: bool) -> Self {
         self.ingress_private = Some(private);
+        self
+    }
+
+    /// When enabled, Restate may preempt the invocation when idle (e.g. awaiting a call or a signal),
+    /// suspending it before [`inactivity_timeout`](Self::inactivity_timeout) expires, in order to
+    /// free up capacity for other invocations. Disabling preemption keeps this invocation's
+    /// resources held while it waits, at the cost of capacity for other invocations.
+    ///
+    /// If unset, the service-level [`preemptable`](ServiceOptions::preemptable) setting applies,
+    /// which defaults to `true`.
+    ///
+    /// *Note*: Supported only with restate-server >= 1.8.2.
+    pub fn preemptable(mut self, preemptable: bool) -> Self {
+        self.preemptable = Some(preemptable);
         self
     }
 

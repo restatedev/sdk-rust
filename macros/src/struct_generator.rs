@@ -32,6 +32,19 @@ fn opt_doc(doc: &Option<String>) -> TokenStream2 {
     }
 }
 
+fn metadata_map(metadata: &[(String, String)]) -> TokenStream2 {
+    if metadata.is_empty() {
+        return quote! { Default::default() };
+    }
+    let (keys, values): (Vec<_>, Vec<_>) = metadata.iter().cloned().unzip();
+    quote! {
+        [#( (#keys, #values) ),*]
+            .into_iter()
+            .map(|(k, v): (&str, &str)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+}
+
 fn opt_on_max_attempts(v: Option<OnMaxAttempts>) -> TokenStream2 {
     match v {
         Some(OnMaxAttempts::Pause) => {
@@ -215,6 +228,8 @@ fn discovery(svc: &StructService) -> TokenStream2 {
             };
         let enable_lazy_state = opt_lit(opts.enable_lazy_state);
         let ingress_private = opt_lit(opts.ingress_private);
+        let preemptable = opt_lit(opts.preemptable);
+        let metadata = metadata_map(&opts.metadata);
         let retry = retry_policy_tokens(opts);
         let RetryPolicyTokens {
             initial_interval,
@@ -231,7 +246,7 @@ fn discovery(svc: &StructService) -> TokenStream2 {
                 output: #output_schema,
                 ty: #handler_ty,
                 documentation: #documentation,
-                metadata: Default::default(),
+                metadata: #metadata,
                 abort_timeout: #abort_timeout,
                 inactivity_timeout: #inactivity_timeout,
                 journal_retention: #journal_retention,
@@ -239,6 +254,7 @@ fn discovery(svc: &StructService) -> TokenStream2 {
                 workflow_completion_retention: #workflow_completion_retention,
                 enable_lazy_state: #enable_lazy_state,
                 ingress_private: #ingress_private,
+                preemptable: #preemptable,
                 retry_policy_initial_interval: #initial_interval,
                 retry_policy_max_interval: #max_interval,
                 retry_policy_max_attempts: #max_attempts,
@@ -256,6 +272,8 @@ fn discovery(svc: &StructService) -> TokenStream2 {
     let idempotency_retention = opt_lit(opts.idempotency_retention);
     let enable_lazy_state = opt_lit(opts.enable_lazy_state);
     let ingress_private = opt_lit(opts.ingress_private);
+    let preemptable = opt_lit(opts.preemptable);
+    let metadata = metadata_map(&opts.metadata);
     let RetryPolicyTokens {
         initial_interval,
         max_interval,
@@ -273,13 +291,14 @@ fn discovery(svc: &StructService) -> TokenStream2 {
                         .expect("Service name valid"),
                     handlers: vec![#( #handlers ),*],
                     documentation: #documentation,
-                    metadata: Default::default(),
+                    metadata: #metadata,
                     abort_timeout: #abort_timeout,
                     inactivity_timeout: #inactivity_timeout,
                     journal_retention: #journal_retention,
                     idempotency_retention: #idempotency_retention,
                     enable_lazy_state: #enable_lazy_state,
                     ingress_private: #ingress_private,
+                    preemptable: #preemptable,
                     retry_policy_initial_interval: #initial_interval,
                     retry_policy_max_interval: #max_interval,
                     retry_policy_max_attempts: #max_attempts,

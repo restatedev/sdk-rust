@@ -34,6 +34,9 @@ pub(crate) struct CommonOptions {
     pub(crate) workflow_completion_retention: Option<u64>,
     pub(crate) enable_lazy_state: Option<bool>,
     pub(crate) ingress_private: Option<bool>,
+    pub(crate) preemptable: Option<bool>,
+    /// `metadata(key = "value", "dotted.key" = "value")` entries, in declaration order.
+    pub(crate) metadata: Vec<(String, String)>,
     pub(crate) retry_policy: RetryPolicyArgs,
 }
 
@@ -101,7 +104,7 @@ pub(crate) fn parse_service_args(
                     "unsupported attribute argument `{ident}`; supported arguments are: \
                      name, client_visibility, inactivity_timeout, abort_timeout, \
                      journal_retention, idempotency_retention, lazy_state, ingress_private, \
-                     invocation_retry_policy(..){}",
+                     preemptable, metadata(..), invocation_retry_policy(..){}",
                     if service_ty == ServiceType::Workflow {
                         ", workflow_completion_retention"
                     } else {
@@ -148,7 +151,9 @@ fn apply_common_meta(opts: &mut CommonOptions, meta: &Meta, level: ConfigLevel) 
         },
         "lazy_state" => opts.enable_lazy_state = Some(parse_flag_or_bool(meta)?),
         "ingress_private" => opts.ingress_private = Some(parse_flag_or_bool(meta)?),
+        "preemptable" => opts.preemptable = Some(parse_flag_or_bool(meta)?),
         "invocation_retry_policy" => parse_retry_policy(&mut opts.retry_policy, meta)?,
+        "metadata" => parse_metadata(&mut opts.metadata, meta)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -181,6 +186,60 @@ fn parse_retry_policy(retry: &mut RetryPolicyArgs, meta: &Meta) -> Result<()> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Parse a `metadata(key = "value", "dotted.key" = "value", ..)` group. Keys are identifiers or
+/// string literals (for keys that aren't valid identifiers); values are string literals.
+fn parse_metadata(metadata: &mut Vec<(String, String)>, meta: &Meta) -> Result<()> {
+    use syn::parse::{Parse, ParseStream};
+
+    struct Entry {
+        key: String,
+        key_span: proc_macro2::Span,
+        value: String,
+    }
+
+    impl Parse for Entry {
+        fn parse(input: ParseStream) -> Result<Self> {
+            let (key, key_span) = if input.peek(syn::LitStr) {
+                let lit: syn::LitStr = input.parse()?;
+                (lit.value(), lit.span())
+            } else if input.peek(Ident::peek_any) {
+                let ident = Ident::parse_any(input)?;
+                (ident.unraw().to_string(), ident.span())
+            } else {
+                return Err(input
+                    .error("expected a metadata key, either an identifier or a string literal"));
+            };
+            input.parse::<syn::Token![=]>()?;
+            let value: syn::LitStr = input
+                .parse()
+                .map_err(|e| Error::new(e.span(), "expected a string literal as metadata value"))?;
+            Ok(Entry {
+                key,
+                key_span,
+                value: value.value(),
+            })
+        }
+    }
+
+    let Meta::List(list) = meta else {
+        return Err(Error::new_spanned(
+            meta,
+            "`metadata` expects a group, e.g. `metadata(team = \"payments\", \"owner.email\" = \"..\")`",
+        ));
+    };
+    let entries = list.parse_args_with(Punctuated::<Entry, Comma>::parse_terminated)?;
+    for entry in entries {
+        if metadata.iter().any(|(k, _)| *k == entry.key) {
+            return Err(Error::new(
+                entry.key_span,
+                format!("duplicate metadata key {:?}", entry.key),
+            ));
+        }
+        metadata.push((entry.key, entry.value));
     }
     Ok(())
 }
@@ -475,8 +534,8 @@ fn read_handler_attr(attr: &Attribute) -> Result<(Option<String>, CommonOptions)
                         format!(
                             "unsupported `#[handler]` argument `{ident}`; supported arguments are: \
                              name, inactivity_timeout, abort_timeout, journal_retention, \
-                             idempotency_retention, lazy_state, ingress_private, \
-                             invocation_retry_policy(..)"
+                             idempotency_retention, lazy_state, ingress_private, preemptable, \
+                             metadata(..), invocation_retry_policy(..)"
                         ),
                     ));
                 }
