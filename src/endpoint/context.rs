@@ -18,7 +18,7 @@ use pin_project_lite::pin_project;
 use restate_sdk_shared_core::{
     AttachInvocationTarget, AwakeableHandle, CoreVM, Error as CoreError, Header, NonEmptyValue,
     NotificationHandle, OnMaxAttempts, PayloadOptions, RetryPolicy, RunExitResult, RunHandle,
-    Target, TerminalFailure, VM, Value,
+    Target, TerminalFailure, UnresolvedFuture, VM, Value,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -386,17 +386,10 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
     }
 
-    pub fn select(
-        &self,
-        handles: Vec<NotificationHandle>,
-    ) -> impl Future<Output = Result<usize, TerminalError>> + Send {
-        self.select_and_poll_run_closures(handles, |_| false)
-    }
-
-    /// Like [`Self::select`], but `poll_run_closures` polls the `ctx.run()` closures of the
-    /// selected futures (see [`SealedDurableFuture::poll_run_closure`]), so they can be executed
-    /// concurrently while awaiting. Used by [`crate::select!`] and
-    /// [`crate::context::DurableFuturesUnordered`].
+    /// Awaits the first completed of `handles`, returning its index. `poll_run_closures` polls the
+    /// `ctx.run()` closures of the selected futures (see
+    /// [`SealedDurableFuture::poll_run_closure`]), so they can be executed concurrently while
+    /// awaiting. Used by [`crate::select!`] and [`crate::context::DurableFuturesUnordered`].
     #[doc(hidden)]
     pub fn select_and_poll_run_closures<P>(
         &self,
@@ -406,13 +399,29 @@ impl ContextInternal {
     where
         P: FnMut(&mut Context<'_>) -> bool,
     {
-        let mut await_loop = AwaitLoop::first_completed(Arc::clone(&self.inner), handles);
+        let ctx = Arc::clone(&self.inner);
+        let mut await_loop = AwaitLoop::new(
+            Arc::clone(&ctx),
+            UnresolvedFuture::FirstCompleted(
+                handles
+                    .iter()
+                    .copied()
+                    .map(UnresolvedFuture::Single)
+                    .collect(),
+            ),
+        );
         InterceptErrorFuture::new(
             self.clone(),
             poll_fn(move |cx| {
                 Poll::Ready(
                     match ready!(await_loop.poll_await(cx, &mut poll_run_closures)) {
-                        Ok(AwaitOutcome::Completed(idx)) => Ok(Ok(idx)),
+                        Ok(AwaitOutcome::Completed) => {
+                            let inner = must_lock!(ctx);
+                            Ok(Ok(handles
+                                .iter()
+                                .position(|h| inner.vm.is_completed(*h))
+                                .expect("do_await returned AnyCompleted, but none of the selected handles is completed")))
+                        }
                         Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
                         Err(e) => Err(Error::from(e)),
                     },
@@ -1197,7 +1206,7 @@ where
         let mut await_loop = this
             .await_loop
             .take()
-            .unwrap_or_else(|| AwaitLoop::single(Arc::clone(&this.ctx.inner), handle));
+            .unwrap_or_else(|| AwaitLoop::new(Arc::clone(&this.ctx.inner), handle.into()));
         let res = match await_loop.poll_await(cx, |cx| this.poll_closure(cx)) {
             Poll::Pending => {
                 this.await_loop = Some(await_loop);
@@ -1207,7 +1216,7 @@ where
         };
 
         let res = match res {
-            Ok(AwaitOutcome::Completed(_)) => this.take_result(handle),
+            Ok(AwaitOutcome::Completed) => this.take_result(handle),
             Ok(AwaitOutcome::Cancelled) => {
                 if matches!(this.closure, RunClosureState::Executing { .. }) {
                     this.cancelled = true;
@@ -1391,10 +1400,10 @@ fn get_async_result(
     ctx: Arc<Mutex<ContextInternalInner>>,
     handle: NotificationHandle,
 ) -> impl Future<Output = Result<Value, Error>> + Send {
-    let mut await_loop = AwaitLoop::single(Arc::clone(&ctx), handle);
+    let mut await_loop = AwaitLoop::new(Arc::clone(&ctx), handle.into());
     poll_fn(move |cx| {
         Poll::Ready(match ready!(await_loop.poll_await(cx, |_| false)) {
-            Ok(AwaitOutcome::Completed(_)) => take_notification(&ctx, handle),
+            Ok(AwaitOutcome::Completed) => take_notification(&ctx, handle),
             Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
             Err(e) => Err(e.into()),
         })

@@ -1,18 +1,31 @@
 use crate::endpoint::ErrorInner;
 use crate::endpoint::context::{ContextInternalInner, must_lock};
-use restate_sdk_shared_core::{
-    AwaitResponse, Error as CoreError, NotificationHandle, UnresolvedFuture, VM,
-};
+use restate_sdk_shared_core::{AwaitResponse, Error as CoreError, UnresolvedFuture, VM};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// Outcome of an [`AwaitLoop`].
 pub(crate) enum AwaitOutcome {
-    /// The handle at this index (in the awaited handles) is completed,
-    /// and its notification can be taken.
-    Completed(usize),
+    /// Some of the awaited handles completed, and their notifications can be taken.
+    ///
+    /// This doesn't mean the whole [`UnresolvedFuture`] is resolved: the owner of the loop checks
+    /// which handles completed, see [`AwaitResponse::AnyCompleted`].
+    Completed,
     /// The invocation got cancelled while awaiting.
     Cancelled,
+}
+
+enum State {
+    /// Not polled yet.
+    Init,
+    /// Owns the context's await slot, see [`ContextInternalInner::awaiting`],
+    /// and asks the VM to make progress with `do_await`.
+    Awaiting,
+    /// Owns the context's await slot. The last `do_await` said that only new input,
+    /// or a run completion proposal, can make progress.
+    WaitingInput,
+    /// Returned [`Poll::Ready`], and doesn't own the await slot.
+    Done,
 }
 
 /// The one and only loop driving the VM while user code awaits a Restate future.
@@ -23,46 +36,21 @@ pub(crate) enum AwaitOutcome {
 /// the input stream, and the only caller of `do_await`.
 ///
 /// `ctx.run()` closures are executed lazily: the VM asks to execute them (`ExecuteRun`) only when
-/// they're part of the awaited handles. Because the closures are owned by the run futures, the
+/// they're part of the awaited future. Because the closures are owned by the run futures, the
 /// owner of the `AwaitLoop` passes a `poll_run_closures` function, which polls the run closures
 /// of the awaited futures and returns `true` if any of them completed (proposing its result).
 pub(crate) struct AwaitLoop {
     ctx: Arc<Mutex<ContextInternalInner>>,
-    handles: Vec<NotificationHandle>,
-    /// If true, await the single handle, otherwise the first completed among the handles.
-    single: bool,
-    /// Whether this loop owns the context's await slot, see [`ContextInternalInner::awaiting`].
-    registered: bool,
-    /// The last `do_await` said only new input can make progress (or a run completion proposal).
-    waiting_input: bool,
+    future: UnresolvedFuture,
+    state: State,
 }
 
 impl AwaitLoop {
-    pub(crate) fn single(
-        ctx: Arc<Mutex<ContextInternalInner>>,
-        handle: NotificationHandle,
-    ) -> Self {
-        Self::new(ctx, vec![handle], true)
-    }
-
-    pub(crate) fn first_completed(
-        ctx: Arc<Mutex<ContextInternalInner>>,
-        handles: Vec<NotificationHandle>,
-    ) -> Self {
-        Self::new(ctx, handles, false)
-    }
-
-    fn new(
-        ctx: Arc<Mutex<ContextInternalInner>>,
-        handles: Vec<NotificationHandle>,
-        single: bool,
-    ) -> Self {
+    pub(crate) fn new(ctx: Arc<Mutex<ContextInternalInner>>, future: UnresolvedFuture) -> Self {
         Self {
             ctx,
-            handles,
-            single,
-            registered: false,
-            waiting_input: false,
+            future,
+            state: State::Init,
         }
     }
 
@@ -71,23 +59,28 @@ impl AwaitLoop {
         cx: &mut Context<'_>,
         mut poll_run_closures: impl FnMut(&mut Context<'_>) -> bool,
     ) -> Poll<Result<AwaitOutcome, ErrorInner>> {
-        if !self.registered {
-            let mut inner = must_lock!(self.ctx);
-            if inner.awaiting {
-                return Poll::Ready(Err(ErrorInner::ConcurrentAwait));
+        match self.state {
+            State::Init => {
+                let mut inner = must_lock!(self.ctx);
+                if inner.awaiting {
+                    self.state = State::Done;
+                    return Poll::Ready(Err(ErrorInner::ConcurrentAwait));
+                }
+                inner.awaiting = true;
+                self.state = State::Awaiting;
             }
-            inner.awaiting = true;
-            self.registered = true;
+            State::Awaiting | State::WaitingInput => {}
+            State::Done => panic!("AwaitLoop polled after completion"),
         }
 
-        let res = self.poll_await_inner(cx, &mut poll_run_closures);
+        let res = self.poll_loop(cx, &mut poll_run_closures);
         if res.is_ready() {
-            self.unregister();
+            self.release();
         }
         res
     }
 
-    fn poll_await_inner(
+    fn poll_loop(
         &mut self,
         cx: &mut Context<'_>,
         poll_run_closures: &mut impl FnMut(&mut Context<'_>) -> bool,
@@ -98,42 +91,26 @@ impl AwaitLoop {
 
             let mut inner = must_lock!(self.ctx);
 
-            // Unless a run completion was proposed, only new input can make progress.
-            if self.waiting_input && !proposed_run_completion {
+            // Flush what we have, notably commands, run completion proposals,
+            // and the AwaitingOnMessage describing what we're waiting for,
+            // before eventually blocking on input.
+            inner.flush_output()?;
+
+            if matches!(self.state, State::WaitingInput) && !proposed_run_completion {
                 match inner.read.poll_recv(cx) {
                     Poll::Ready(read_result) => inner.notify_input(read_result),
+                    // Either new input, or one of the executing run closures
+                    // (polled with the same waker) will wake us up.
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            self.waiting_input = false;
+            self.state = State::Awaiting;
 
-            // Flush what we have, notably commands and run completion proposals,
-            // before eventually blocking.
-            inner.flush_output()?;
-
-            let unresolved_future = if self.single {
-                UnresolvedFuture::Single(self.handles[0])
-            } else {
-                UnresolvedFuture::FirstCompleted(
-                    self.handles
-                        .iter()
-                        .copied()
-                        .map(UnresolvedFuture::Single)
-                        .collect(),
-                )
-            };
-            match inner.vm.do_await(unresolved_future) {
+            match inner.vm.do_await(self.future.clone()) {
                 Ok(AwaitResponse::AnyCompleted) => {
                     // DoProgress might cause a flip of the replaying state
                     inner.maybe_flip_span_replaying_field();
-                    let idx = self
-                        .handles
-                        .iter()
-                        .position(|h| inner.vm.is_completed(*h))
-                        .expect(
-                            "This is not supposed to happen, none of the awaited handles is completed even though do_await returned AnyCompleted",
-                        );
-                    return Poll::Ready(Ok(AwaitOutcome::Completed(idx)));
+                    return Poll::Ready(Ok(AwaitOutcome::Completed));
                 }
                 Ok(AwaitResponse::ExecuteRun(handle)) => {
                     // Mark the run as to execute, and loop to poll the run closures, starting it.
@@ -146,19 +123,7 @@ impl AwaitLoop {
                     waiting_input: true,
                     ..
                 }) => {
-                    // do_await buffered an AwaitingOnMessage describing what we're
-                    // suspending on; flush it to the runtime before we block on input,
-                    // otherwise the runtime never learns what we're waiting for.
-                    inner.flush_output()?;
-                    match inner.read.poll_recv(cx) {
-                        Poll::Ready(read_result) => inner.notify_input(read_result),
-                        Poll::Pending => {
-                            // Either new input, or one of the executing run closures
-                            // (polled with the same waker) will wake us up.
-                            self.waiting_input = true;
-                            return Poll::Pending;
-                        }
-                    }
+                    self.state = State::WaitingInput;
                 }
                 Ok(AwaitResponse::WaitingExternalProgress {
                     waiting_run_proposal: true,
@@ -191,9 +156,11 @@ impl AwaitLoop {
         }
     }
 
-    fn unregister(&mut self) {
-        if self.registered {
-            self.registered = false;
+    /// Moves to [`State::Done`], releasing the await slot if owned.
+    fn release(&mut self) {
+        if let State::Awaiting | State::WaitingInput =
+            std::mem::replace(&mut self.state, State::Done)
+        {
             // Use try_lock: this might be invoked while dropping, and we don't want to panic there.
             if let Ok(mut inner) = self.ctx.try_lock() {
                 inner.awaiting = false;
@@ -204,6 +171,6 @@ impl AwaitLoop {
 
 impl Drop for AwaitLoop {
     fn drop(&mut self) {
-        self.unregister();
+        self.release();
     }
 }

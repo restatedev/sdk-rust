@@ -46,4 +46,6 @@ replay (#134). It now fails loudly instead.
   and `futures::FutureExt`/`TryFutureExt` are in scope (including inside `select!` arms, where the
   macro imports `DurableFuture`), calls such as `ctx.run(..).map_ok(..)` become ambiguous (E0034).
   Use fully qualified syntax, e.g. `TryFutureExt::map_ok(ctx.run(..), ..)`.
+- The internal `ContextInternal::select` method was removed: it couldn't execute `ctx.run()`
+  closures. Use `select!` or `DurableFuturesUnordered`.
 - `restate-sdk-shared-core` is bumped to `8.7.4`.
