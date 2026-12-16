@@ -22,26 +22,11 @@
 //! Like the TypeScript library, one DEK encrypts many values and is replaced after 50M of them, in
 //! the background. Unwrapped DEKs are cached, so KMS Decrypt runs once per DEK.
 //!
-//! Set `KMS_KEY_ID` to a symmetric KMS key ID, ARN or alias. AWS region and credentials come from
-//! the default AWS providers. Both the service and the client need `kms:GenerateDataKey` and
+//! `KMS_KEY_ID` is a symmetric KMS key ID, ARN or alias. AWS region and credentials come from the
+//! default AWS providers. Both the service and the client need `kms:GenerateDataKey` and
 //! `kms:Decrypt` on the key: the codec creates a DEK at startup, even to only read.
 //!
-//! Start the service, then register it with `restate deployments register http://localhost:9080`:
-//!
-//! ```text
-//! export KMS_KEY_ID=alias/my-key
-//! cargo run --example kms_codec --features reqwest-client
-//! ```
-//!
-//! The request body and the response are encrypted too, so callers need the same codec. Call the
-//! service through the ingress client with:
-//!
-//! ```text
-//! cargo run --example kms_codec --features reqwest-client -- save alice 'my secret'
-//! cargo run --example kms_codec --features reqwest-client -- read alice
-//! ```
-//!
-//! `restate kv get SecretNotes alice` then shows that the stored note starts with `RTv1`.
+//! `restate kv get SecretNotes alice` shows that the stored note starts with `RTv1`.
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -50,8 +35,6 @@ use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::DataKeySpec;
 use bytes::{BufMut, Bytes, BytesMut};
 use restate_sdk::codec::JournalValueCodec;
-use restate_sdk::ingress::Client;
-use restate_sdk::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,7 +46,7 @@ const ROTATE_AFTER: u64 = 50_000_000;
 const ROTATION_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
-enum KmsCodecError {
+pub enum KmsCodecError {
     #[error("{0}")]
     Format(&'static str),
     #[error("failed to encrypt journal value")]
@@ -79,7 +62,7 @@ const INVALID_PREFIX: KmsCodecError = KmsCodecError::Format("Invalid stored ciph
 const INVALID_LENGTH: KmsCodecError = KmsCodecError::Format("Invalid stored ciphertext length");
 
 /// Journal value codec writing RTv1 values, with KMS envelope encryption.
-struct KmsCodec(Arc<Inner>);
+pub struct KmsCodec(Arc<Inner>);
 
 struct Inner {
     kms: aws_sdk_kms::Client,
@@ -106,7 +89,7 @@ struct Dek {
 
 impl KmsCodec {
     /// Creates the codec and its first DEK.
-    async fn new(kms: aws_sdk_kms::Client, key_id: String) -> Result<Self, KmsCodecError> {
+    pub async fn new(kms: aws_sdk_kms::Client, key_id: String) -> Result<Self, KmsCodecError> {
         let dek = generate_dek(&kms, &key_id).await?;
         let inner = Inner {
             kms,
@@ -275,66 +258,4 @@ fn aes_key(plaintext: Option<&Blob>) -> Result<Aes256Gcm, KmsCodecError> {
 
 fn kms_error(err: impl std::error::Error) -> KmsCodecError {
     KmsCodecError::Kms(DisplayErrorContext(err).to_string())
-}
-
-/// A virtual object whose input, output, state and run results are all encrypted.
-struct SecretNotes;
-
-#[object]
-impl SecretNotes {
-    #[handler]
-    async fn save(&self, ctx: ObjectContext<'_>, note: String) -> HandlerResult<String> {
-        ctx.set("note", note.clone());
-        let audit = ctx
-            .run(|| async move { Ok(format!("saved {} bytes", note.len())) })
-            .name("audit")
-            .await?;
-        Ok(audit)
-    }
-
-    #[handler]
-    async fn read(&self, ctx: SharedObjectContext<'_>) -> HandlerResult<Option<String>> {
-        Ok(ctx.get("note").await?)
-    }
-}
-
-const USAGE: &str = "usage: kms_codec [save KEY NOTE | read KEY]";
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-
-    let key_id = std::env::var("KMS_KEY_ID")
-        .map_err(|_| "set KMS_KEY_ID to the ID, ARN or alias of the KMS key that wraps the DEKs")?;
-    let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let codec = KmsCodec::new(aws_sdk_kms::Client::new(&config), key_id).await?;
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        let endpoint = Endpoint::builder()
-            .bind(SecretNotes)
-            .journal_value_codec(codec)
-            .build();
-        HttpServer::new(endpoint)
-            .listen_and_serve("0.0.0.0:9080".parse()?)
-            .await;
-        return Ok(());
-    }
-
-    // The client encodes the request and decodes the response with the same codec.
-    let client = Client::builder("http://localhost:8080".parse()?, reqwest::Client::new())
-        .journal_value_codec(codec)
-        .build()?;
-    match &args[..] {
-        [command, key, note] if command == "save" => {
-            let notes = SecretNotesIngressClient::from_client(client, key.clone());
-            println!("{}", notes.save(note.clone()).call().await?.into_body()?);
-        }
-        [command, key] if command == "read" => {
-            let notes = SecretNotesIngressClient::from_client(client, key.clone());
-            println!("{:?}", notes.read().call().await?.into_body()?);
-        }
-        _ => return Err(USAGE.into()),
-    }
-    Ok(())
 }
