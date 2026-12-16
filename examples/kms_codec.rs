@@ -1,9 +1,9 @@
 //! Encrypts journal values with AWS KMS envelope encryption.
 //!
-//! Every value the SDK writes to the journal (handler input and output, state, `ctx.run` results,
-//! call parameters, awakeable, signal and promise values) goes through a [`JournalValueCodec`].
-//! This one encrypts each value with AES-256-GCM under a data encryption key (DEK), which is
-//! itself encrypted ("wrapped") by a KMS key. Restate only stores ciphertext.
+//! Journal values (handler input and output, state, `ctx.run` results, call parameters, awakeable,
+//! signal and promise values) go through a [`JournalValueCodec`]. This one encrypts each value
+//! with AES-256-GCM under a data encryption key (DEK), which is itself encrypted ("wrapped") by a
+//! KMS key. Keys, names, headers, error messages and empty handler input stay in plain text.
 //!
 //! Values use the RTv1 format of the TypeScript
 //! [journal-encryption](https://github.com/restatedev/journal-encryption) library, so they can be
@@ -23,8 +23,8 @@
 //! the background. Unwrapped DEKs are cached, so KMS Decrypt runs once per DEK.
 //!
 //! Set `KMS_KEY_ID` to a symmetric KMS key ID, ARN or alias. AWS region and credentials come from
-//! the default AWS providers. Encrypting needs `kms:GenerateDataKey` on the key, decrypting needs
-//! `kms:Decrypt`.
+//! the default AWS providers. Both the service and the client need `kms:GenerateDataKey` and
+//! `kms:Decrypt` on the key: the codec creates a DEK at startup, even to only read.
 //!
 //! Start the service, then register it with `restate deployments register http://localhost:9080`:
 //!
@@ -54,11 +54,13 @@ use restate_sdk::ingress::Client;
 use restate_sdk::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
 const PREFIX: &[u8] = b"RTv1\0";
 const IV_LENGTH: usize = 12;
 const ROTATE_AFTER: u64 = 50_000_000;
+const ROTATION_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 enum KmsCodecError {
@@ -84,7 +86,7 @@ struct Inner {
     key_id: String,
     encrypting: Mutex<EncryptingState>,
     // Wrapped DEK => unwrapped DEK. Concurrent decodes of one DEK share a single KMS call, and a
-    // failed call leaves the cell empty, so the next decode calls KMS again.
+    // failed call removes the entry, so the next decode calls KMS again.
     decrypting: Mutex<HashMap<Bytes, Arc<OnceCell<Aes256Gcm>>>>,
 }
 
@@ -92,6 +94,8 @@ struct EncryptingState {
     dek: Arc<Dek>,
     count: u64,
     rotating: bool,
+    // After a failed rotation, the next one waits until then, so KMS isn't called on every encode.
+    next_rotation: Instant,
 }
 
 /// A DEK, unwrapped and as wrapped by KMS.
@@ -111,6 +115,7 @@ impl KmsCodec {
                 dek: dek.clone(),
                 count: 0,
                 rotating: false,
+                next_rotation: Instant::now(),
             }),
             decrypting: Mutex::default(),
         };
@@ -140,13 +145,17 @@ impl Inner {
                 state.dek = dek;
                 state.count = 0;
             }
-            // The TypeScript library exits the process here. This keeps the old DEK, and the
-            // next encode tries again.
-            Err(e) => tracing::error!("Failed to rotate DEK, still using the old one: {e}"),
+            // The TypeScript library exits the process here. This keeps the old DEK, and tries
+            // again after a delay.
+            Err(e) => {
+                state.next_rotation = Instant::now() + ROTATION_RETRY_DELAY;
+                tracing::error!("Failed to rotate DEK, still using the old one: {e}");
+            }
         }
     }
 
-    /// The unwrapped DEK, from the cache or from KMS Decrypt.
+    /// The unwrapped DEK, from the cache or from KMS Decrypt. A failed Decrypt is dropped from the
+    /// cache, so made-up wrapped DEKs don't fill it.
     async fn decrypting_cipher(&self, wrapped: &[u8]) -> Result<Aes256Gcm, KmsCodecError> {
         let cell = {
             let mut decrypting = self.decrypting.lock().unwrap();
@@ -165,8 +174,20 @@ impl Inner {
                 tracing::info!("Loaded decrypting DEK");
                 aes_key(output.plaintext())
             })
-            .await?;
-        Ok(cipher.clone())
+            .await;
+        match cipher {
+            Ok(cipher) => Ok(cipher.clone()),
+            Err(e) => {
+                let mut decrypting = self.decrypting.lock().unwrap();
+                if decrypting
+                    .get(wrapped)
+                    .is_some_and(|c| Arc::ptr_eq(c, &cell) && !c.initialized())
+                {
+                    decrypting.remove(wrapped);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -177,7 +198,10 @@ impl JournalValueCodec for KmsCodec {
         let dek = {
             let mut state = self.0.encrypting.lock().unwrap();
             state.count += 1;
-            if state.count > ROTATE_AFTER && !state.rotating {
+            if state.count > ROTATE_AFTER
+                && !state.rotating
+                && Instant::now() >= state.next_rotation
+            {
                 state.rotating = true;
                 tokio::spawn(self.0.clone().rotate());
             }
