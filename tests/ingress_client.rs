@@ -1660,3 +1660,91 @@ async fn reqwest_alias_executes_and_buffers_an_http_exchange() {
     let _: restate_sdk::ingress::ReqwestClient =
         restate_sdk::ingress::ReqwestClient::new(base_uri, custom_reqwest).unwrap();
 }
+
+/// Adds a prefix on encode, and requires it on decode.
+struct PrefixCodec;
+
+impl restate_sdk::codec::JournalValueCodec for PrefixCodec {
+    type Error = FakeTransportError;
+
+    fn encode(&self, value: Bytes) -> Result<Bytes, FakeTransportError> {
+        Ok([b"enc:", value.as_ref()].concat().into())
+    }
+
+    async fn decode(&self, value: Bytes) -> Result<Bytes, FakeTransportError> {
+        value
+            .strip_prefix(b"enc:")
+            .map(Bytes::copy_from_slice)
+            .ok_or(FakeTransportError("cannot decode"))
+    }
+}
+
+fn codec_client() -> (Client<FakeExecutor>, Capture) {
+    let capture = Capture::default();
+    let client = Client::builder("http://example.test".parse().unwrap(), capture.executor())
+        .journal_value_codec(PrefixCodec)
+        .build()
+        .unwrap();
+    (client, capture)
+}
+
+#[tokio::test]
+async fn journal_value_codec_encodes_requests_and_decodes_call_attach_and_output() {
+    let (client, capture) = codec_client();
+
+    capture.respond(invocation_response(
+        StatusCode::OK,
+        "inv",
+        br#"enc:"called""#.as_slice(),
+    ));
+    let response = client
+        .request::<String, String>(RequestTarget::service("Service", "echo"), "in".to_owned())
+        .call()
+        .await
+        .unwrap();
+    let handle = response.invocation_handle();
+    assert_eq!(response.into_body().unwrap(), "called");
+
+    capture.respond(raw_response(
+        StatusCode::OK,
+        br#"enc:"attached""#.as_slice(),
+    ));
+    assert_eq!(handle.attach().await.unwrap().into_body(), "attached");
+
+    capture.respond(raw_response(StatusCode::OK, br#"enc:"ready""#.as_slice()));
+    assert_eq!(
+        handle.output().await.unwrap().into_body(),
+        Output::Ready("ready".to_owned())
+    );
+
+    let requests = capture.take_requests();
+    assert_eq!(requests[0].body().as_ref(), br#"enc:"in""#);
+}
+
+#[tokio::test]
+async fn journal_value_codec_decodes_only_ok_responses() {
+    let (client, capture) = codec_client();
+    let request = || {
+        client.request::<String, String>(RequestTarget::service("Service", "echo"), "in".to_owned())
+    };
+
+    // Not encoded: decoding fails, and the error keeps the raw response.
+    capture.respond(invocation_response(
+        StatusCode::OK,
+        "inv",
+        br#""plain""#.as_slice(),
+    ));
+    let error = expect_error(request().call().await);
+    assert!(matches!(error, ClientError::PayloadDecode { .. }));
+    assert_preserved_response(error, StatusCode::OK, br#""plain""#);
+
+    // Error responses aren't journal values: they're returned untouched.
+    capture.respond(invocation_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "inv",
+        b"boom".as_slice(),
+    ));
+    let error = expect_error(request().call().await.unwrap().into_body());
+    assert!(matches!(error, ClientError::Status { .. }));
+    assert_preserved_response(error, StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+}

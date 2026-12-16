@@ -171,6 +171,8 @@ trybuild = "1.0"
 reqwest = { version = "0.13", features = ["json"] }
 rand = "0.10"
 schemars = "1.2"
+# Protocol messages, to drive an invocation through the endpoint in tests
+restate-sdk-shared-core = { version = "=8.7.4", features = ["_protocol"] }
 
 [build-dependencies]
 jsonptr = "0.7"

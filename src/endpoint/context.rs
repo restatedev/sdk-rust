@@ -8,12 +8,14 @@ use crate::endpoint::futures::durable_future_impl::DurableFutureImpl;
 use crate::endpoint::futures::intercept_error::InterceptErrorFuture;
 use crate::endpoint::futures::trap::TrapFuture;
 use crate::endpoint::handler_state::HandlerStateNotifier;
-use crate::endpoint::{BoxError, Error, ErrorInner, InputReceiver, OutputSender};
+use crate::endpoint::{
+    BoxError, BoxedJournalValueCodec, Error, ErrorInner, InputReceiver, OutputSender,
+};
 use crate::errors::{HandlerErrorInner, HandlerResult, TerminalError};
 use crate::serde::{Deserialize, Serialize};
 use bytes::Bytes;
 use futures::FutureExt;
-use futures::future::{Either, Shared};
+use futures::future::{BoxFuture, Either, Shared};
 use pin_project_lite::pin_project;
 use restate_sdk_shared_core::{
     AttachInvocationTarget, AwakeableHandle, CoreVM, Error as CoreError, Header, NonEmptyValue,
@@ -22,7 +24,7 @@ use restate_sdk_shared_core::{
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::future::{Future, poll_fn, ready};
+use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
@@ -105,6 +107,21 @@ impl ContextInternalInner {
             None,
         );
         self.handler_state.mark_error(e);
+    }
+
+    /// Fails the invocation with a terminal error, because the input can't be read.
+    fn fail_input(&mut self, err: TerminalError) {
+        let error_inner = ErrorInner::Deserialization {
+            syscall: "input",
+            err: err.0.clone().into(),
+        };
+        let _ = self.vm.sys_write_output(
+            NonEmptyValue::Failure(err.into()),
+            PayloadOptions::default(),
+        );
+        let _ = self.vm.sys_end();
+        // This causes the trap, plus logs the error
+        self.handler_state.mark_error(error_inner.into());
     }
 
     pub(super) fn maybe_flip_span_replaying_field(&mut self) {
@@ -210,6 +227,7 @@ pub struct ContextInternal {
     svc_name: String,
     handler_name: String,
     inner: Arc<Mutex<ContextInternalInner>>,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 }
 
 impl ContextInternal {
@@ -220,6 +238,7 @@ impl ContextInternal {
         read: InputReceiver,
         write: OutputSender,
         handler_state: HandlerStateNotifier,
+        journal_value_codec: Option<BoxedJournalValueCodec>,
     ) -> Self {
         Self {
             svc_name,
@@ -230,7 +249,38 @@ impl ContextInternal {
                 write,
                 handler_state,
             ))),
+            journal_value_codec,
         }
+    }
+
+    /// Serializes a journal value, then encodes it with the codec, if one is set.
+    ///
+    /// Call it before taking the lock: the codec is user code.
+    fn serialize_journal_value<T: Serialize>(
+        &self,
+        syscall: &'static str,
+        t: &T,
+    ) -> Result<Bytes, Error> {
+        let value = t
+            .serialize()
+            .map_err(|e| Error::serialization(syscall, e))?;
+        match &self.journal_value_codec {
+            Some(codec) => codec
+                .encode(value)
+                .map_err(|err| ErrorInner::JournalValueCodec { op: "encode", err }.into()),
+            None => Ok(value),
+        }
+    }
+
+    fn get_async_result(
+        &self,
+        handle: NotificationHandle,
+    ) -> impl Future<Output = Result<Value, Error>> + Send + use<> {
+        get_async_result(
+            Arc::clone(&self.inner),
+            handle,
+            self.journal_value_codec.clone(),
+        )
     }
 
     pub fn service_name(&self) -> &str {
@@ -243,68 +293,76 @@ impl ContextInternal {
 
     pub fn input<T: Deserialize>(&self) -> impl Future<Output = (T, InputMetadata)> {
         let mut inner_lock = must_lock!(self.inner);
-        let input_result =
-            inner_lock
-                .vm
-                .sys_input()
-                .map_err(ErrorInner::VM)
-                .map(|mut raw_input| {
-                    let headers = http::HeaderMap::<String>::try_from(
-                        &raw_input
-                            .headers
-                            .into_iter()
-                            .map(|h| (h.key.to_string(), h.value.to_string()))
-                            .collect::<HashMap<String, String>>(),
-                    )
-                    .map_err(|e| {
-                        TerminalError::new_with_code(400, format!("Cannot decode headers: {e:?}"))
-                    })?;
+        let input_result = inner_lock
+            .vm
+            .sys_input()
+            .map_err(ErrorInner::VM)
+            .map(|raw_input| {
+                let headers = http::HeaderMap::<String>::try_from(
+                    &raw_input
+                        .headers
+                        .into_iter()
+                        .map(|h| (h.key.to_string(), h.value.to_string()))
+                        .collect::<HashMap<String, String>>(),
+                )
+                .map_err(|e| {
+                    TerminalError::new_with_code(400, format!("Cannot decode headers: {e:?}"))
+                })?;
 
-                    Ok::<_, TerminalError>((
-                        T::deserialize(&mut (raw_input.input)).map_err(|e| {
-                            TerminalError::new_with_code(
-                                400,
-                                format!("Cannot decode input payload: {e:?}"),
-                            )
-                        })?,
-                        InputMetadata {
-                            invocation_id: raw_input.invocation_id,
-                            random_seed: raw_input.random_seed,
-                            key: raw_input.key,
-                            headers,
-                            scope: raw_input.scope,
-                            limit_key: raw_input.limit_key,
-                            idempotency_key: raw_input.idempotency_key,
-                        },
-                    ))
-                });
+                Ok::<_, TerminalError>((
+                    raw_input.input,
+                    InputMetadata {
+                        invocation_id: raw_input.invocation_id,
+                        random_seed: raw_input.random_seed,
+                        key: raw_input.key,
+                        headers,
+                        scope: raw_input.scope,
+                        limit_key: raw_input.limit_key,
+                        idempotency_key: raw_input.idempotency_key,
+                    },
+                ))
+            });
         inner_lock.maybe_flip_span_replaying_field();
 
-        match input_result {
-            Ok(Ok(i)) => {
-                drop(inner_lock);
-                return Either::Left(ready(i));
-            }
+        let (input, metadata) = match input_result {
+            Ok(Ok(i)) => i,
             Ok(Err(err)) => {
-                let error_inner = ErrorInner::Deserialization {
-                    syscall: "input",
-                    err: err.0.clone().into(),
-                };
-                let _ = inner_lock.vm.sys_write_output(
-                    NonEmptyValue::Failure(err.into()),
-                    PayloadOptions::default(),
-                );
-                let _ = inner_lock.vm.sys_end();
-                // This causes the trap, plus logs the error
-                inner_lock.handler_state.mark_error(error_inner.into());
-                drop(inner_lock);
+                inner_lock.fail_input(err);
+                return Either::Right(TrapFuture::default());
             }
             Err(e) => {
                 inner_lock.fail(e.into());
-                drop(inner_lock);
+                return Either::Right(TrapFuture::default());
             }
-        }
-        Either::Right(TrapFuture::default())
+        };
+        drop(inner_lock);
+
+        let ctx = self.clone();
+        Either::Left(async move {
+            // Like a deserialization failure, an input decode failure is terminal.
+            let mut input = match decode_journal_value(ctx.journal_value_codec.clone(), input).await
+            {
+                Ok(input) => input,
+                Err(e) => {
+                    must_lock!(ctx.inner).fail_input(TerminalError::new_with_code(
+                        400,
+                        format!("Failed to decode input using journal value codec: {e}"),
+                    ));
+                    return TrapFuture::default().await;
+                }
+            };
+
+            match T::deserialize(&mut input) {
+                Ok(t) => (t, metadata),
+                Err(e) => {
+                    must_lock!(ctx.inner).fail_input(TerminalError::new_with_code(
+                        400,
+                        format!("Cannot decode input payload: {e:?}"),
+                    ));
+                    TrapFuture::default().await
+                }
+            }
+        })
     }
 
     pub fn get<T: Deserialize>(
@@ -320,7 +378,7 @@ impl ContextInternal {
         );
         inner_lock.maybe_flip_span_replaying_field();
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Void) => Ok(Ok(None)),
             Ok(Value::Success(mut s)) => {
                 let t =
@@ -344,7 +402,7 @@ impl ContextInternal {
         let handle = unwrap_or_trap!(inner_lock, inner_lock.vm.sys_state_get_keys(None,));
         inner_lock.maybe_flip_span_replaying_field();
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Failure(f)) => Ok(Err(f.into())),
             Ok(Value::StateKeys(s)) => Ok(Ok(s)),
             Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
@@ -359,8 +417,9 @@ impl ContextInternal {
     }
 
     pub fn set<T: Serialize>(&self, key: &str, t: T) {
+        let value = self.serialize_journal_value("set_state", &t);
         let mut inner_lock = must_lock!(self.inner);
-        match t.serialize() {
+        match value {
             Ok(b) => {
                 let _ =
                     inner_lock
@@ -369,7 +428,7 @@ impl ContextInternal {
                 inner_lock.maybe_flip_span_replaying_field();
             }
             Err(e) => {
-                inner_lock.fail(Error::serialization("set_state", e));
+                inner_lock.fail(e);
             }
         }
     }
@@ -443,7 +502,7 @@ impl ContextInternal {
         );
         inner_lock.maybe_flip_span_replaying_field();
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Void) => Ok(Ok(())),
             Ok(Value::Failure(f)) => Ok(Err(f.into())),
             Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
@@ -474,6 +533,7 @@ impl ContextInternal {
         headers: Vec<(String, String)>,
         req: Req,
     ) -> impl CallFuture<Response = Res> + Send {
+        let input = self.serialize_journal_value("call", &req);
         let mut inner_lock = must_lock!(self.inner);
 
         let mut target: Target = request_target.into();
@@ -487,14 +547,12 @@ impl ContextInternal {
                 value: v.into(),
             })
             .collect();
-        let call_result = Req::serialize(&req)
-            .map_err(|e| Error::serialization("call", e))
-            .and_then(|input| {
-                inner_lock
-                    .vm
-                    .sys_call(target, input, None, PayloadOptions::default())
-                    .map_err(Into::into)
-            });
+        let call_result = input.and_then(|input| {
+            inner_lock
+                .vm
+                .sys_call(target, input, None, PayloadOptions::default())
+                .map_err(Into::into)
+        });
 
         let call_handle = match call_result {
             Ok(t) => t,
@@ -514,37 +572,32 @@ impl ContextInternal {
         // Let's prepare the two futures here
         let invocation_id_fut = InterceptErrorFuture::new(
             self.clone(),
-            get_async_result(
-                Arc::clone(&self.inner),
-                call_handle.invocation_id_notification_handle,
-            )
+            self.get_async_result(call_handle.invocation_id_notification_handle)
+                .map(|res| match res {
+                    Ok(Value::Failure(f)) => Ok(Err(f.into())),
+                    Ok(Value::InvocationId(s)) => Ok(Ok(s)),
+                    Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
+                        variant: <&'static str>::from(v),
+                        syscall: "call",
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }),
+        );
+        let result_future = self
+            .get_async_result(call_handle.call_notification_handle)
             .map(|res| match res {
-                Ok(Value::Failure(f)) => Ok(Err(f.into())),
-                Ok(Value::InvocationId(s)) => Ok(Ok(s)),
+                Ok(Value::Success(mut s)) => Ok(Ok(
+                    Res::deserialize(&mut s).map_err(|e| Error::deserialization("call", e))?
+                )),
+                Ok(Value::Failure(f)) => Ok(Err(TerminalError::from(f))),
                 Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
                     variant: <&'static str>::from(v),
                     syscall: "call",
                 }
                 .into()),
                 Err(e) => Err(e),
-            }),
-        );
-        let result_future = get_async_result(
-            Arc::clone(&self.inner),
-            call_handle.call_notification_handle,
-        )
-        .map(|res| match res {
-            Ok(Value::Success(mut s)) => Ok(Ok(
-                Res::deserialize(&mut s).map_err(|e| Error::deserialization("call", e))?
-            )),
-            Ok(Value::Failure(f)) => Ok(Err(TerminalError::from(f))),
-            Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
-                variant: <&'static str>::from(v),
-                syscall: "call",
-            }
-            .into()),
-            Err(e) => Err(e),
-        });
+            });
 
         CallFutureImpl {
             invocation_id_future: Either::Left(invocation_id_fut).shared(),
@@ -565,6 +618,7 @@ impl ContextInternal {
         req: Req,
         delay: Option<Duration>,
     ) -> SendHandle {
+        let input = self.serialize_journal_value("send", &req);
         let mut inner_lock = must_lock!(self.inner);
 
         let mut target: Target = request_target.into();
@@ -578,10 +632,10 @@ impl ContextInternal {
                 value: v.into(),
             })
             .collect();
-        let input = match Req::serialize(&req) {
+        let input = match input {
             Ok(b) => b,
             Err(e) => {
-                inner_lock.fail(Error::serialization("send", e));
+                inner_lock.fail(e);
                 return SendHandle::new(self.clone(), TrapFuture::default().boxed());
             }
         };
@@ -609,20 +663,17 @@ impl ContextInternal {
 
         let invocation_id_fut = InterceptErrorFuture::new(
             self.clone(),
-            get_async_result(
-                Arc::clone(&self.inner),
-                send_handle.invocation_id_notification_handle,
-            )
-            .map(|res| match res {
-                Ok(Value::Failure(f)) => Ok(Err(f.into())),
-                Ok(Value::InvocationId(s)) => Ok(Ok(s)),
-                Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
-                    variant: <&'static str>::from(v),
-                    syscall: "send",
-                }
-                .into()),
-                Err(e) => Err(e),
-            }),
+            self.get_async_result(send_handle.invocation_id_notification_handle)
+                .map(|res| match res {
+                    Ok(Value::Failure(f)) => Ok(Err(f.into())),
+                    Ok(Value::InvocationId(s)) => Ok(Ok(s)),
+                    Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
+                        variant: <&'static str>::from(v),
+                        syscall: "send",
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }),
         );
 
         SendHandle::new(self.clone(), invocation_id_fut.boxed())
@@ -657,7 +708,7 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
         drop(inner_lock);
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Success(mut s)) => Ok(Ok(T::deserialize(&mut s)
                 .map_err(|e| Error::deserialization("attach_invocation", e))?)),
             Ok(Value::Failure(f)) => Ok(Err(f.into())),
@@ -686,7 +737,7 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
         drop(inner_lock);
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Success(mut s)) => {
                 let t = T::deserialize(&mut s).map_err(|e| Error::deserialization("signal", e))?;
                 Ok(Ok(t))
@@ -705,8 +756,9 @@ impl ContextInternal {
 
     /// Resolve a named signal on a target invocation.
     pub fn resolve_signal<T: Serialize>(&self, invocation_id: &str, name: &str, t: T) {
+        let value = self.serialize_journal_value("resolve_signal", &t);
         let mut inner_lock = must_lock!(self.inner);
-        match t.serialize() {
+        match value {
             Ok(b) => {
                 let _ = inner_lock.vm.sys_complete_signal(
                     invocation_id.to_owned(),
@@ -715,7 +767,7 @@ impl ContextInternal {
                 );
             }
             Err(e) => {
-                inner_lock.fail(Error::serialization("resolve_signal", e));
+                inner_lock.fail(e);
             }
         }
     }
@@ -757,7 +809,7 @@ impl ContextInternal {
         };
         drop(inner_lock);
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Success(mut s)) => Ok(Ok(
                 T::deserialize(&mut s).map_err(|e| Error::deserialization("awakeable", e))?
             )),
@@ -777,8 +829,9 @@ impl ContextInternal {
     }
 
     pub fn resolve_awakeable<T: Serialize>(&self, id: &str, t: T) {
+        let value = self.serialize_journal_value("resolve_awakeable", &t);
         let mut inner_lock = must_lock!(self.inner);
-        match t.serialize() {
+        match value {
             Ok(b) => {
                 let _ = inner_lock.vm.sys_complete_awakeable(
                     id.to_owned(),
@@ -787,7 +840,7 @@ impl ContextInternal {
                 );
             }
             Err(e) => {
-                inner_lock.fail(Error::serialization("resolve_awakeable", e));
+                inner_lock.fail(e);
             }
         }
     }
@@ -813,7 +866,7 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
         drop(inner_lock);
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Success(mut s)) => {
                 let t = T::deserialize(&mut s).map_err(|e| Error::deserialization("promise", e))?;
                 Ok(Ok(t))
@@ -839,7 +892,7 @@ impl ContextInternal {
         inner_lock.maybe_flip_span_replaying_field();
         drop(inner_lock);
 
-        let poll_future = get_async_result(Arc::clone(&self.inner), handle).map(|res| match res {
+        let poll_future = self.get_async_result(handle).map(|res| match res {
             Ok(Value::Void) => Ok(Ok(None)),
             Ok(Value::Success(mut s)) => {
                 let t = T::deserialize(&mut s)
@@ -859,8 +912,9 @@ impl ContextInternal {
     }
 
     pub fn resolve_promise<T: Serialize>(&self, name: &str, t: T) {
+        let value = self.serialize_journal_value("resolve_promise", &t);
         let mut inner_lock = must_lock!(self.inner);
-        match t.serialize() {
+        match value {
             Ok(b) => {
                 let _ = inner_lock.vm.sys_complete_promise(
                     name.to_owned(),
@@ -869,13 +923,7 @@ impl ContextInternal {
                 );
             }
             Err(e) => {
-                inner_lock.fail(
-                    ErrorInner::Serialization {
-                        syscall: "resolve_promise",
-                        err: Box::new(e),
-                    }
-                    .into(),
-                );
+                inner_lock.fail(e);
             }
         }
     }
@@ -902,22 +950,15 @@ impl ContextInternal {
 
     // Used by codegen
     pub fn handle_handler_result<T: Serialize>(&self, res: HandlerResult<T>) {
+        let res = res.map(|success| self.serialize_journal_value("output", &success));
         let mut inner_lock = must_lock!(self.inner);
 
         let res_to_write = match res {
-            Ok(success) => match T::serialize(&success) {
-                Ok(t) => NonEmptyValue::Success(t),
-                Err(e) => {
-                    inner_lock.fail(
-                        ErrorInner::Serialization {
-                            syscall: "output",
-                            err: Box::new(e),
-                        }
-                        .into(),
-                    );
-                    return;
-                }
-            },
+            Ok(Ok(t)) => NonEmptyValue::Success(t),
+            Ok(Err(e)) => {
+                inner_lock.fail(e);
+                return;
+            }
             Err(e) => match e.0 {
                 HandlerErrorInner::Retryable(err) => {
                     inner_lock.fail(ErrorInner::HandlerResult { err }.into());
@@ -1022,6 +1063,8 @@ enum RunFutureState {
     ///  started closure always ran to completion. Instead, the closure should get a cancellation
     ///  signal it can react to, rather than the cancellation waiting for the closure to complete.
     Cancelling,
+    /// The run completed with a success value, decoding it with the journal value codec.
+    Decoding(BoxFuture<'static, Result<Bytes, Error>>),
     /// Returned [`Poll::Ready`].
     Done,
 }
@@ -1104,10 +1147,10 @@ where
                     self.closure = RunClosureState::Done;
 
                     let res = match res {
-                        Ok(t) => match Ret::serialize(&t) {
+                        Ok(t) => match self.ctx.serialize_journal_value("run", &t) {
                             Ok(b) => RunExitResult::Success(b),
                             Err(e) => {
-                                self.ctx.fail(Error::serialization("run", e));
+                                self.ctx.fail(e);
                                 cx.waker().wake_by_ref();
                                 return false;
                             }
@@ -1176,6 +1219,33 @@ impl<Run, Ret, RunFnFut> RunFutureImpl<Run, Ret, RunFnFut> {
             state: RunFutureState::Idle,
         }
     }
+
+    fn complete(
+        &mut self,
+        cx: &mut Context<'_>,
+        res: Result<Result<Ret, TerminalError>, Error>,
+    ) -> Poll<Result<Ret, TerminalError>> {
+        self.state = RunFutureState::Done;
+        match res {
+            Ok(r) => Poll::Ready(r),
+            Err(e) => {
+                self.run.ctx.fail(e);
+
+                // Here is the secret sauce. This will immediately cause the whole future chain to be polled,
+                //  but the poll here will be intercepted by HandlerStateAwareFuture
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+}
+
+fn deserialize_run_result<Ret: Deserialize>(
+    mut s: Bytes,
+) -> Result<Result<Ret, TerminalError>, Error> {
+    Ret::deserialize(&mut s)
+        .map(Ok)
+        .map_err(|e| Error::deserialization("run", e))
 }
 
 impl<Run, Ret, RunFnFut> RunFuture<Result<Ret, TerminalError>> for RunFutureImpl<Run, Ret, RunFnFut>
@@ -1227,9 +1297,16 @@ where
                         match ready!(await_loop.poll_await(cx, &mut [Pin::new(&mut this.run)])) {
                             Ok(AwaitOutcome::Completed) => {
                                 match must_take_notification(&this.run.ctx.inner, handle) {
-                                    Ok(Value::Success(mut s)) => Ret::deserialize(&mut s)
-                                        .map(Ok)
-                                        .map_err(|e| Error::deserialization("run", e)),
+                                    Ok(Value::Success(s)) => {
+                                        this.state = RunFutureState::Decoding(
+                                            decode_journal_value(
+                                                this.run.ctx.journal_value_codec.clone(),
+                                                s,
+                                            )
+                                            .boxed(),
+                                        );
+                                        continue;
+                                    }
                                     Ok(Value::Failure(f)) => Ok(Err(f.into())),
                                     Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
                                         variant: <&'static str>::from(v),
@@ -1246,18 +1323,11 @@ where
                             Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
                             Err(e) => Err(e.into()),
                         };
-                    this.state = RunFutureState::Done;
-                    return match res {
-                        Ok(r) => Poll::Ready(r),
-                        Err(e) => {
-                            this.run.ctx.fail(e);
-
-                            // Here is the secret sauce. This will immediately cause the whole future chain to be polled,
-                            //  but the poll here will be intercepted by HandlerStateAwareFuture
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                    };
+                    return this.complete(cx, res);
+                }
+                RunFutureState::Decoding(decode_future) => {
+                    let res = ready!(decode_future.poll_unpin(cx)).and_then(deserialize_run_result);
+                    return this.complete(cx, res);
                 }
                 RunFutureState::Cancelling => {
                     this.run.poll_closure(cx);
@@ -1429,9 +1499,10 @@ fn must_take_notification(
 fn get_async_result(
     ctx: Arc<Mutex<ContextInternalInner>>,
     handle: NotificationHandle,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 ) -> impl Future<Output = Result<Value, Error>> + Send {
     let mut await_loop = AwaitLoop::new(Arc::clone(&ctx), handle.into());
-    poll_fn(move |cx| {
+    let value_future = poll_fn(move |cx| {
         // No run closures to poll.
         Poll::Ready(
             match ready!(await_loop.poll_await::<dyn SealedDurableFuture>(cx, &mut [])) {
@@ -1440,5 +1511,28 @@ fn get_async_result(
                 Err(e) => Err(e.into()),
             },
         )
-    })
+    });
+    async move {
+        // The await loop is done here, so decoding doesn't hold the await slot.
+        match value_future.await? {
+            Value::Success(value) => decode_journal_value(journal_value_codec, value)
+                .await
+                .map(Value::Success),
+            value => Ok(value),
+        }
+    }
+}
+
+/// Decodes a journal value with the codec, if one is set.
+async fn decode_journal_value(
+    journal_value_codec: Option<BoxedJournalValueCodec>,
+    value: Bytes,
+) -> Result<Bytes, Error> {
+    match journal_value_codec {
+        Some(codec) => codec
+            .decode(value)
+            .await
+            .map_err(|err| ErrorInner::JournalValueCodec { op: "decode", err }.into()),
+        None => Ok(value),
+    }
 }

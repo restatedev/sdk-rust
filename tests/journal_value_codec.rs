@@ -1,0 +1,285 @@
+//! Tests for the journal value codec, driving invocations through the endpoint with protocol
+//! messages.
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use restate_sdk::codec::JournalValueCodec;
+use restate_sdk::prelude::*;
+use restate_sdk_shared_core::Version;
+use restate_sdk_shared_core::service_protocol::messages::{
+    ErrorMessage, InputCommandMessage, OutputCommandMessage, ProposeRunCompletionMessage,
+    RestateEncodableMessage, RunCommandMessage, RunCompletionNotificationMessage,
+    SetStateCommandMessage, StartMessage, Value, output_command_message,
+    propose_run_completion_message, run_completion_notification_message, start_message,
+};
+use restate_sdk_shared_core::service_protocol::{Decoder, Encoder, MessageType, RawMessage};
+use std::fmt;
+
+const VERSION: Version = Version::V6;
+
+/// Adds a prefix on encode, and requires it on decode.
+struct PrefixCodec;
+
+#[derive(Debug)]
+struct CodecError(&'static str);
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot {}", self.0)
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+impl JournalValueCodec for PrefixCodec {
+    type Error = CodecError;
+
+    fn encode(&self, value: Bytes) -> Result<Bytes, CodecError> {
+        if value == "\"fail-encode\"" {
+            return Err(CodecError("encode"));
+        }
+        Ok([b"enc:", value.as_ref()].concat().into())
+    }
+
+    async fn decode(&self, value: Bytes) -> Result<Bytes, CodecError> {
+        value
+            .strip_prefix(b"enc:")
+            .map(Bytes::copy_from_slice)
+            .ok_or(CodecError("decode"))
+    }
+}
+
+struct Codec;
+
+#[object]
+impl Codec {
+    #[handler]
+    async fn state(&self, ctx: ObjectContext<'_>, input: String) -> HandlerResult<String> {
+        let old: Option<String> = ctx.get("k").await?;
+        ctx.set("k", input.clone());
+        Ok(format!("{}+{input}", old.unwrap_or_default()))
+    }
+
+    #[handler]
+    async fn run(&self, ctx: ObjectContext<'_>, input: String) -> HandlerResult<String> {
+        ctx.set("k", input);
+        Ok(ctx.run(|| async { Ok("ran".to_string()) }).await?)
+    }
+
+    #[handler]
+    async fn echo(&self, _ctx: ObjectContext<'_>, input: String) -> HandlerResult<String> {
+        Ok(input)
+    }
+}
+
+fn enc(json: &str) -> Bytes {
+    Bytes::from(format!("enc:{json}"))
+}
+
+fn start(known_entries: u32, state: Option<Bytes>) -> StartMessage {
+    StartMessage {
+        id: Bytes::from_static(b"invocation-id"),
+        debug_id: "inv".to_string(),
+        known_entries,
+        state_map: state
+            .map(|value| start_message::StateEntry {
+                key: Bytes::from_static(b"k"),
+                value,
+            })
+            .into_iter()
+            .collect(),
+        key: "key".to_string(),
+        ..Default::default()
+    }
+}
+
+fn input(value: Bytes) -> InputCommandMessage {
+    InputCommandMessage {
+        value: Some(Value { content: value }),
+        ..Default::default()
+    }
+}
+
+fn encode(msg: &impl RestateEncodableMessage) -> Bytes {
+    Encoder::new(VERSION).encode(msg)
+}
+
+/// Runs one invocation through the endpoint, and returns the messages it sent back.
+async fn invoke(handler: &str, journal: Vec<Bytes>) -> Vec<RawMessage> {
+    let endpoint = Endpoint::builder()
+        .bind(Codec)
+        .journal_value_codec(PrefixCodec)
+        .build();
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("/invoke/Codec/{handler}"))
+        .header("content-type", VERSION.content_type())
+        .body(Full::new(journal.concat().into()))
+        .unwrap();
+
+    let body = endpoint
+        .handle(request)
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let mut decoder = Decoder::new(VERSION);
+    decoder.push(body);
+    std::iter::from_fn(|| decoder.consume_next().unwrap()).collect()
+}
+
+fn find(messages: &[RawMessage], ty: MessageType) -> RawMessage {
+    messages
+        .iter()
+        .find(|m| m.ty() == ty)
+        .unwrap_or_else(|| panic!("no {ty:?} in {messages:?}"))
+        .clone()
+}
+
+fn output(messages: &[RawMessage]) -> output_command_message::Result {
+    find(messages, MessageType::OutputCommand)
+        .decode_to::<OutputCommandMessage>(0)
+        .unwrap()
+        .result
+        .unwrap()
+}
+
+#[tokio::test]
+async fn encodes_writes_and_decodes_reads() {
+    let messages = invoke(
+        "state",
+        vec![
+            encode(&start(1, Some(enc("\"old\"")))),
+            encode(&input(enc("\"new\""))),
+        ],
+    )
+    .await;
+
+    let set_state = find(&messages, MessageType::SetStateCommand)
+        .decode_to::<SetStateCommandMessage>(0)
+        .unwrap();
+    assert_eq!(set_state.value.unwrap().content, enc("\"new\""));
+    assert_eq!(
+        output(&messages),
+        output_command_message::Result::Value(Value {
+            content: enc("\"old+new\"")
+        })
+    );
+}
+
+#[tokio::test]
+async fn encodes_run_result_on_first_execution() {
+    let messages = invoke(
+        "run",
+        vec![encode(&start(1, None)), encode(&input(enc("\"new\"")))],
+    )
+    .await;
+
+    let proposal = find(&messages, MessageType::ProposeRunCompletion)
+        .decode_to::<ProposeRunCompletionMessage>(0)
+        .unwrap();
+    assert_eq!(
+        proposal.result.unwrap(),
+        propose_run_completion_message::Result::Value(enc("\"ran\""))
+    );
+}
+
+#[tokio::test]
+async fn replay_decodes_run_result_and_skips_payload_checks() {
+    let messages = invoke(
+        "run",
+        vec![
+            encode(&start(4, None)),
+            encode(&input(enc("\"new\""))),
+            // Encoding isn't deterministic (e.g. random IVs): the replayed value differs.
+            encode(&SetStateCommandMessage {
+                key: Bytes::from_static(b"k"),
+                value: Some(Value {
+                    content: enc("\"different\""),
+                }),
+                ..Default::default()
+            }),
+            encode(&RunCommandMessage {
+                result_completion_id: 1,
+                ..Default::default()
+            }),
+            encode(&RunCompletionNotificationMessage {
+                completion_id: 1,
+                result: Some(run_completion_notification_message::Result::Value(Value {
+                    content: enc("\"ran\""),
+                })),
+            }),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        output(&messages),
+        output_command_message::Result::Value(Value {
+            content: enc("\"ran\"")
+        })
+    );
+}
+
+#[tokio::test]
+async fn input_decode_failure_is_terminal() {
+    let messages = invoke(
+        "echo",
+        vec![
+            encode(&start(1, None)),
+            encode(&input(Bytes::from_static(b"\"not encoded\""))),
+        ],
+    )
+    .await;
+
+    let output_command_message::Result::Failure(failure) = output(&messages) else {
+        panic!("expected a failure output");
+    };
+    assert_eq!(failure.code, 400);
+    find(&messages, MessageType::End);
+}
+
+#[tokio::test]
+async fn state_decode_failure_is_retryable() {
+    let messages = invoke(
+        "state",
+        vec![
+            encode(&start(1, Some(Bytes::from_static(b"\"not encoded\"")))),
+            encode(&input(enc("\"new\""))),
+        ],
+    )
+    .await;
+
+    let error = find(&messages, MessageType::Error)
+        .decode_to::<ErrorMessage>(0)
+        .unwrap();
+    assert_eq!(error.code, 500);
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.ty() != MessageType::OutputCommand)
+    );
+}
+
+#[tokio::test]
+async fn output_encode_failure_is_retryable() {
+    let messages = invoke(
+        "echo",
+        vec![
+            encode(&start(1, None)),
+            encode(&input(enc("\"fail-encode\""))),
+        ],
+    )
+    .await;
+
+    let error = find(&messages, MessageType::Error)
+        .decode_to::<ErrorMessage>(0)
+        .unwrap();
+    assert_eq!(error.code, 500);
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.ty() != MessageType::OutputCommand)
+    );
+}

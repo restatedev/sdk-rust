@@ -5,6 +5,7 @@ mod handler_state;
 
 pub use builder::{Builder, HandlerOptions, ServiceOptions};
 
+use crate::codec::JournalValueCodec;
 use crate::endpoint::futures::handler_state_aware::HandlerStateAwareFuture;
 use crate::endpoint::futures::intercept_error::InterceptErrorFuture;
 use crate::endpoint::handler_state::HandlerStateNotifier;
@@ -19,7 +20,8 @@ use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Either, Full};
 use pin_project_lite::pin_project;
 use restate_sdk_shared_core::{
-    CoreVM, Error as CoreError, Header, HeaderMap, IdentityVerifier, ResponseHead, VM, VerifyError,
+    CoreVM, Error as CoreError, Header, HeaderMap, IdentityVerifier, NonDeterministicChecksOption,
+    ResponseHead, VM, VMOptions, VerifyError,
 };
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -65,6 +67,7 @@ impl Error {
             | ErrorInner::UnexpectedValueVariantForSyscall { .. }
             | ErrorInner::Deserialization { .. }
             | ErrorInner::Serialization { .. }
+            | ErrorInner::JournalValueCodec { .. }
             | ErrorInner::HandlerResult { .. }
             | ErrorInner::InputDrain(_)
             | ErrorInner::ConcurrentAwait => 500,
@@ -117,6 +120,12 @@ pub(crate) enum ErrorInner {
         #[source]
         err: BoxError,
     },
+    #[error("Journal value codec failed to {op}: {err:?}'")]
+    JournalValueCodec {
+        op: &'static str,
+        #[source]
+        err: BoxError,
+    },
     #[error("Handler failed with retryable error: {err:?}'")]
     HandlerResult {
         #[source]
@@ -161,6 +170,41 @@ impl Service for BoxedService {
     }
 }
 
+trait DynJournalValueCodec {
+    fn encode(&self, value: Bytes) -> Result<Bytes, BoxError>;
+    fn decode(&self, value: Bytes) -> BoxFuture<'_, Result<Bytes, BoxError>>;
+}
+
+impl<C: JournalValueCodec> DynJournalValueCodec for C {
+    fn encode(&self, value: Bytes) -> Result<Bytes, BoxError> {
+        JournalValueCodec::encode(self, value).map_err(Into::into)
+    }
+
+    fn decode(&self, value: Bytes) -> BoxFuture<'_, Result<Bytes, BoxError>> {
+        JournalValueCodec::decode(self, value)
+            .map(|res| res.map_err(Into::into))
+            .boxed()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BoxedJournalValueCodec(Arc<dyn DynJournalValueCodec + Send + Sync + 'static>);
+
+impl BoxedJournalValueCodec {
+    pub(crate) fn new<C: JournalValueCodec>(codec: C) -> Self {
+        Self(Arc::new(codec))
+    }
+
+    pub(crate) fn encode(&self, value: Bytes) -> Result<Bytes, BoxError> {
+        self.0.encode(value)
+    }
+
+    pub(crate) fn decode(&self, value: Bytes) -> BoxFuture<'static, Result<Bytes, BoxError>> {
+        let codec = Arc::clone(&self.0);
+        async move { codec.decode(value).await }.boxed()
+    }
+}
+
 /// This struct encapsulates all the business logic to handle incoming requests to the SDK,
 /// including service discovery, invocations and identity verification.
 ///
@@ -179,6 +223,7 @@ struct EndpointInner {
     svcs: HashMap<String, BoxedService>,
     discovery_services: Vec<crate::discovery::Service>,
     identity_verifier: IdentityVerifier,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 }
 
 #[derive(Default)]
@@ -267,7 +312,17 @@ impl Endpoint {
         };
 
         // Prepare vm
-        let vm = match CoreVM::new(headers, Default::default()) {
+        // Codecs may be non-deterministic (e.g. encryption with random IVs),
+        // so payload bytes can differ on replay.
+        let vm_options = VMOptions {
+            non_determinism_checks: if self.0.journal_value_codec.is_some() {
+                NonDeterministicChecksOption::PayloadChecksDisabled
+            } else {
+                NonDeterministicChecksOption::Enabled
+            },
+            ..Default::default()
+        };
+        let vm = match CoreVM::new(headers, vm_options) {
             Ok(vm) => vm,
             Err(e) => return error_response(e),
         };
@@ -596,6 +651,7 @@ async fn handle_invocation(
         .svcs
         .get(&svc_name)
         .expect("service must exist at this point");
+    let journal_value_codec = endpoint.journal_value_codec.clone();
 
     let span = info_span!(
         "restate_sdk_endpoint_handle",
@@ -616,6 +672,7 @@ async fn handle_invocation(
             input_rx,
             output_tx,
             handler_state_tx,
+            journal_value_codec,
         );
 
         // Start user code

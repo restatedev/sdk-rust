@@ -246,6 +246,7 @@
 pub mod endpoint;
 pub mod service;
 
+pub mod codec;
 pub mod configuration;
 pub mod context;
 pub mod discovery;
