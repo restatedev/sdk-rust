@@ -123,6 +123,7 @@ http-body = "1.0.1"
 http-body-util = "0.1"
 hyper = { version = "1.8", optional = true}
 hyper-util = { version = "0.1", default-features = false, optional = true }
+json-serde = "1.1"
 jsonwebtoken = { version = "10.3", default-features = false, optional = true }
 pin-project-lite = "0.2"
 percent-encoding = "2.3"
@@ -177,7 +178,7 @@ jsonptr = "0.7"
 prettyplease = "0.2"
 serde_json = { version = "1.0" }
 syn = "2.0"
-typify = { version = "0.6" }
+typify = { version = "0.11" }
 
 [workspace]
 members = ["macros", "test-services", "testcontainers"]
