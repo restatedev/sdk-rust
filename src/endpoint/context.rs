@@ -1006,17 +1006,35 @@ impl ContextInternal {
 ///  closes the input. Once shared-core exposes a way to release an executing run, call it at the
 ///  end of each await for the started but unfinished runs, and when dropping this future.
 struct RunFutureImpl<Run, Ret, RunFnFut> {
+    run: RunCommand<Run, Ret, RunFnFut>,
+    state: RunFutureState,
+}
+
+enum RunFutureState {
+    /// Not awaited directly yet. It can still be polled through a Restate combinator.
+    Idle,
+    /// Awaited directly.
+    Awaiting(AwaitLoop),
+    /// The invocation got cancelled while the closure was executing:
+    /// let it complete and propose its result, before returning the cancellation.
+    ///
+    /// TODO(run cancellation) this keeps the behavior of the previous implementation, where a
+    ///  started closure always ran to completion. Instead, the closure should get a cancellation
+    ///  signal it can react to, rather than the cancellation waiting for the closure to complete.
+    Cancelling,
+    /// Returned [`Poll::Ready`].
+    Done,
+}
+
+/// The run command backing a [`RunFutureImpl`]: its registration, and its closure.
+///
+/// This is what the [`AwaitLoop`] polls, see [`SealedDurableFuture::poll_run_closure`].
+struct RunCommand<Run, Ret, RunFnFut> {
     ctx: ContextInternal,
     name: String,
     retry_policy: RetryPolicy,
     handle: OnceLock<NotificationHandle>,
     closure: RunClosureState<Run, RunFnFut>,
-    /// Present while this future is awaited directly.
-    await_loop: Option<AwaitLoop>,
-    /// The invocation got cancelled while the closure was executing.
-    cancelled: bool,
-    /// This future returned `Poll::Ready`.
-    completed: bool,
     phantom_data: PhantomData<fn() -> Ret>,
 }
 
@@ -1030,28 +1048,14 @@ enum RunClosureState<Run, RunFnFut> {
 }
 
 // Nothing is structurally pinned: the closure is never pinned, and its future is boxed.
-impl<Run, Ret, RunFnFut> Unpin for RunFutureImpl<Run, Ret, RunFnFut> {}
+impl<Run, Ret, RunFnFut> Unpin for RunCommand<Run, Ret, RunFnFut> {}
 
-impl<Run, Ret, RunFnFut> RunFutureImpl<Run, Ret, RunFnFut>
+impl<Run, Ret, RunFnFut> RunCommand<Run, Ret, RunFnFut>
 where
     Run: RunClosure<Fut = RunFnFut, Output = Ret>,
     Ret: Serialize + Deserialize,
     RunFnFut: Future<Output = HandlerResult<Ret>>,
 {
-    fn new(ctx: ContextInternal, closure: Run) -> Self {
-        Self {
-            ctx,
-            name: "".to_string(),
-            retry_policy: RetryPolicy::Infinite,
-            handle: OnceLock::new(),
-            closure: RunClosureState::NotStarted(closure),
-            await_loop: None,
-            cancelled: false,
-            completed: false,
-            phantom_data: PhantomData,
-        }
-    }
-
     /// Registers the run command, if not done already.
     fn handle(&self) -> NotificationHandle {
         *self.handle.get_or_init(|| {
@@ -1134,19 +1138,42 @@ where
         }
     }
 
-    fn take_result(&self, handle: NotificationHandle) -> Result<Result<Ret, TerminalError>, Error> {
-        match take_notification(&self.ctx.inner, handle) {
-            Ok(Value::Success(mut s)) => {
-                let t = Ret::deserialize(&mut s).map_err(|e| Error::deserialization("run", e))?;
-                Ok(Ok(t))
-            }
-            Ok(Value::Failure(f)) => Ok(Err(f.into())),
-            Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
-                variant: <&'static str>::from(v),
-                syscall: "run",
-            }
-            .into()),
-            Err(e) => Err(e),
+    fn is_executing(&self) -> bool {
+        matches!(self.closure, RunClosureState::Executing { .. })
+    }
+}
+
+impl<Run, Ret, RunFnFut> SealedDurableFuture for RunCommand<Run, Ret, RunFnFut>
+where
+    Run: RunClosure<Fut = RunFnFut, Output = Ret>,
+    Ret: Serialize + Deserialize,
+    RunFnFut: Future<Output = HandlerResult<Ret>>,
+{
+    fn inner_context(&self) -> ContextInternal {
+        self.ctx.clone()
+    }
+
+    fn handle(&self) -> NotificationHandle {
+        RunCommand::handle(self)
+    }
+
+    fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
+        self.get_mut().poll_closure(cx)
+    }
+}
+
+impl<Run, Ret, RunFnFut> RunFutureImpl<Run, Ret, RunFnFut> {
+    fn new(ctx: ContextInternal, closure: Run) -> Self {
+        Self {
+            run: RunCommand {
+                ctx,
+                name: "".to_string(),
+                retry_policy: RetryPolicy::Infinite,
+                handle: OnceLock::new(),
+                closure: RunClosureState::NotStarted(closure),
+                phantom_data: PhantomData,
+            },
+            state: RunFutureState::Idle,
         }
     }
 }
@@ -1158,7 +1185,7 @@ where
     RunFnFut: Future<Output = HandlerResult<Ret>>,
 {
     fn retry_policy(mut self, retry_policy: RunRetryPolicy) -> Self {
-        self.retry_policy = RetryPolicy::Exponential {
+        self.run.retry_policy = RetryPolicy::Exponential {
             initial_interval: retry_policy.initial_delay,
             factor: retry_policy.factor,
             max_interval: retry_policy.max_delay,
@@ -1170,7 +1197,7 @@ where
     }
 
     fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
+        self.run.name = name.into();
         self
     }
 }
@@ -1185,56 +1212,62 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(!this.completed, "ctx.run() future polled after completion");
-        let handle = this.handle();
-
-        if this.cancelled {
-            // The invocation got cancelled while the closure was executing:
-            // let it complete and propose its result, before returning the cancellation.
-            this.poll_closure(cx);
-            if matches!(this.closure, RunClosureState::Executing { .. }) {
-                return Poll::Pending;
-            }
-            this.completed = true;
-            return Poll::Ready(Err(cancelled_failure().into()));
-        }
-
-        let mut await_loop = this
-            .await_loop
-            .take()
-            .unwrap_or_else(|| AwaitLoop::new(Arc::clone(&this.ctx.inner), handle.into()));
-        let res = match await_loop.poll_await(cx, &mut [Pin::new(&mut *this)]) {
-            Poll::Pending => {
-                this.await_loop = Some(await_loop);
-                return Poll::Pending;
-            }
-            Poll::Ready(res) => res,
-        };
-
-        let res = match res {
-            Ok(AwaitOutcome::Completed) => this.take_result(handle),
-            Ok(AwaitOutcome::Cancelled) => {
-                if matches!(this.closure, RunClosureState::Executing { .. }) {
-                    this.cancelled = true;
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+        let handle = this.run.handle();
+        loop {
+            match &mut this.state {
+                RunFutureState::Idle => {
+                    this.state = RunFutureState::Awaiting(AwaitLoop::new(
+                        Arc::clone(&this.run.ctx.inner),
+                        handle.into(),
+                    ));
                 }
-                Ok(Err(cancelled_failure().into()))
-            }
-            Err(e) => Err(e.into()),
-        };
-        match res {
-            Ok(r) => {
-                this.completed = true;
-                Poll::Ready(r)
-            }
-            Err(e) => {
-                this.ctx.fail(e);
+                RunFutureState::Awaiting(await_loop) => {
+                    let res =
+                        // Run closure gets polled within the await loop
+                        match ready!(await_loop.poll_await(cx, &mut [Pin::new(&mut this.run)])) {
+                            Ok(AwaitOutcome::Completed) => {
+                                match must_take_notification(&this.run.ctx.inner, handle) {
+                                    Ok(Value::Success(mut s)) => Ret::deserialize(&mut s)
+                                        .map(Ok)
+                                        .map_err(|e| Error::deserialization("run", e)),
+                                    Ok(Value::Failure(f)) => Ok(Err(f.into())),
+                                    Ok(v) => Err(ErrorInner::UnexpectedValueVariantForSyscall {
+                                        variant: <&'static str>::from(v),
+                                        syscall: "run",
+                                    }
+                                    .into()),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Ok(AwaitOutcome::Cancelled) if this.run.is_executing() => {
+                                this.state = RunFutureState::Cancelling;
+                                continue;
+                            }
+                            Ok(AwaitOutcome::Cancelled) => Ok(Err(cancelled_failure().into())),
+                            Err(e) => Err(e.into()),
+                        };
+                    this.state = RunFutureState::Done;
+                    return match res {
+                        Ok(r) => Poll::Ready(r),
+                        Err(e) => {
+                            this.run.ctx.fail(e);
 
-                // Here is the secret sauce. This will immediately cause the whole future chain to be polled,
-                //  but the poll here will be intercepted by HandlerStateAwareFuture
-                cx.waker().wake_by_ref();
-                Poll::Pending
+                            // Here is the secret sauce. This will immediately cause the whole future chain to be polled,
+                            //  but the poll here will be intercepted by HandlerStateAwareFuture
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    };
+                }
+                RunFutureState::Cancelling => {
+                    this.run.poll_closure(cx);
+                    if this.run.is_executing() {
+                        return Poll::Pending;
+                    }
+                    this.state = RunFutureState::Done;
+                    return Poll::Ready(Err(cancelled_failure().into()));
+                }
+                RunFutureState::Done => panic!("ctx.run() future polled after completion"),
             }
         }
     }
@@ -1247,15 +1280,15 @@ where
     RunFnFut: Future<Output = HandlerResult<Ret>>,
 {
     fn inner_context(&self) -> ContextInternal {
-        self.ctx.clone()
+        self.run.ctx.clone()
     }
 
     fn handle(&self) -> NotificationHandle {
-        RunFutureImpl::handle(self)
+        self.run.handle()
     }
 
     fn poll_run_closure(self: Pin<&mut Self>, cx: &mut Context<'_>) -> bool {
-        self.get_mut().poll_closure(cx)
+        self.get_mut().run.poll_closure(cx)
     }
 }
 
@@ -1379,7 +1412,8 @@ fn cancelled_failure() -> TerminalFailure {
     }
 }
 
-fn take_notification(
+// To be used when we expect a notification to be available.
+fn must_take_notification(
     ctx: &Mutex<ContextInternalInner>,
     handle: NotificationHandle,
 ) -> Result<Value, Error> {
@@ -1401,7 +1435,7 @@ fn get_async_result(
         // No run closures to poll.
         Poll::Ready(
             match ready!(await_loop.poll_await::<dyn SealedDurableFuture>(cx, &mut [])) {
-                Ok(AwaitOutcome::Completed) => take_notification(&ctx, handle),
+                Ok(AwaitOutcome::Completed) => must_take_notification(&ctx, handle),
                 Ok(AwaitOutcome::Cancelled) => Ok(Value::Failure(cancelled_failure())),
                 Err(e) => Err(e.into()),
             },

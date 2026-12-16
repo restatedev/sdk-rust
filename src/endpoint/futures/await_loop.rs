@@ -9,9 +9,6 @@ use std::task::{Context, Poll};
 /// Outcome of an [`AwaitLoop`].
 pub(crate) enum AwaitOutcome {
     /// Some of the awaited handles completed, and their notifications can be taken.
-    ///
-    /// This doesn't mean the whole [`UnresolvedFuture`] is resolved: the owner of the loop checks
-    /// which handles completed, see [`AwaitResponse::AnyCompleted`].
     Completed,
     /// The invocation got cancelled while awaiting.
     Cancelled,
