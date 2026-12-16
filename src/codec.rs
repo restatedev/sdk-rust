@@ -22,15 +22,6 @@ use std::future::Future;
 /// [`Builder::journal_value_codec`]: crate::endpoint::Builder::journal_value_codec
 /// [`ClientBuilder::journal_value_codec`]: crate::ingress::ClientBuilder::journal_value_codec
 ///
-/// Every reader of these values must use the same codec: services, ingress clients, other SDKs.
-///
-/// Setting a codec disables Restate's payload non-determinism checks, because encoded bytes can
-/// differ on replay (e.g. random IVs).
-///
-/// Handler input that serializes to nothing (`()`, `None`, empty bytes) isn't encoded, because
-/// Restate requires an empty body for handlers that take no input. Other empty values, such as a
-/// `()` handler output, are encoded.
-///
 /// Note: This API is in preview and subject to changes.
 ///
 /// ```rust
