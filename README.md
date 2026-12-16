@@ -276,16 +276,10 @@ The Rust SDK is currently in active development, and might break across releases
 
 The compatibility with Restate is described in the following table:
 
-| Restate Server\sdk-rust | 0.7 - 0.10 | 0.11 - 0.12 |
-|-------------------------|------------|-------------|
-| 1.6                     | ✅         | ✅          |
-| 1.7                     | ✅         | ✅          |
-
-Some features require a minimum version of both Restate and the SDK:
-
-- **Typed ingress client and the new `/restate/` invocation routes**: requires Restate >= 1.7 with
-  sdk-rust >= 0.11
-- **Scope and limit key**: requires Restate >= 1.7 with sdk-rust >= 0.11
+| Restate \ sdk-rust | 0.11 - 0.12 | 0.13 |
+|-------------------------|-------------|------|
+| 1.7                     | ✅          | ✅   |
+| 1.8                     | ✅          | ✅   |
 
 ## Contributing
 
