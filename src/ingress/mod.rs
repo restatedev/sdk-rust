@@ -45,10 +45,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::codec::JournalValueCodec;
 pub use crate::context::RequestTarget;
+use crate::endpoint::BoxedJournalValueCodec;
 use crate::serde::{Deserialize, PayloadMetadata, Serialize};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, InvalidHeaderValue};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, InvalidHeaderValue};
 use http::uri::PathAndQuery;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse,
@@ -167,6 +169,7 @@ struct ClientState<E> {
     authority: http::uri::Authority,
     base_path: String,
     executor: E,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 }
 
 /// A transport-neutral Restate ingress client.
@@ -196,6 +199,7 @@ impl<E: RequestExecutor> Client<E> {
             base_uri,
             executor,
             default_headers: HeaderMap::new(),
+            journal_value_codec: None,
         }
     }
 
@@ -283,6 +287,31 @@ impl<E: RequestExecutor> Client<E> {
         Ok(self.invocation_handle(lookup.invocation_id))
     }
 
+    /// Decodes a 200 OK response body with the codec, if one is set.
+    async fn decode_ok_response(
+        &self,
+        response: HttpResponse<Bytes>,
+    ) -> Result<HttpResponse<Bytes>, ClientError> {
+        let Some(codec) = &self.state.journal_value_codec else {
+            return Ok(response);
+        };
+        if response.status() != StatusCode::OK {
+            return Ok(response);
+        }
+        match codec.decode(response.body().clone()).await {
+            Ok(body) => {
+                let mut response = response.map(|_| body);
+                // The server's length is the encoded one.
+                response.headers_mut().remove(CONTENT_LENGTH);
+                Ok(response)
+            }
+            Err(source) => Err(ClientError::PayloadDecode {
+                source,
+                response: Box::new(response),
+            }),
+        }
+    }
+
     fn uri(&self, path_and_query: String) -> Result<Uri, ClientError> {
         let path_and_query = PathAndQuery::try_from(path_and_query).map_err(request_error)?;
         Uri::builder()
@@ -342,12 +371,23 @@ pub struct ClientBuilder<E> {
     base_uri: Uri,
     executor: E,
     default_headers: HeaderMap,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 }
 
 impl<E: RequestExecutor> ClientBuilder<E> {
     /// Adds or replaces a header included in every request.
     pub fn default_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.default_headers.insert(name, value);
+        self
+    }
+
+    /// Sets a [`JournalValueCodec`] to encode request bodies and decode successful responses.
+    ///
+    /// Use the same codec as the services you call. A codec failure returns a [`ClientError`].
+    ///
+    /// Note: This API is in preview and subject to changes.
+    pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {
+        self.journal_value_codec = Some(BoxedJournalValueCodec::new(codec));
         self
     }
 
@@ -376,6 +416,7 @@ impl<E: RequestExecutor> ClientBuilder<E> {
                 authority,
                 base_path,
                 executor: self.executor,
+                journal_value_codec: self.journal_value_codec,
             }),
             default_headers: Arc::new(self.default_headers),
         })
@@ -456,6 +497,7 @@ impl<E, Req, Res> Request<E, Req, Res> {
                 });
             }
         };
+        let response = client.decode_ok_response(response).await?;
         let handle = client.invocation_handle(invocation_id);
         Ok(CallResponse { response, handle })
     }
@@ -541,6 +583,13 @@ impl<E, Req, Res> Request<E, Req, Res> {
             .map_err(|source| ClientError::Serialization {
                 source: Box::new(source),
             })?;
+        // An empty body isn't encoded: Restate requires it for handlers that take no input.
+        let body = match &client.state.journal_value_codec {
+            Some(codec) if !body.is_empty() => codec
+                .encode(body)
+                .map_err(|source| ClientError::Serialization { source })?,
+            _ => body,
+        };
         let mut merged_headers = client.default_headers.as_ref().clone();
         for (name, value) in headers {
             if let Some(name) = name {
@@ -708,6 +757,8 @@ impl<E, Res> CallResponse<E, Res> {
     }
 
     /// Get the http response with the raw payload
+    ///
+    /// With a [`JournalValueCodec`], the payload is already decoded.
     pub fn into_raw_http_response(self) -> HttpResponse<Bytes> {
         self.response
     }
@@ -829,6 +880,7 @@ where
         if response.status() != StatusCode::OK {
             return Err(status_error(response));
         }
+        let response = self.client.decode_ok_response(response).await?;
         decode_response(response)
     }
 
@@ -842,7 +894,10 @@ where
             ))
             .await?;
         match response.status() {
-            StatusCode::OK => decode_response(response).map(|response| response.map(Output::Ready)),
+            StatusCode::OK => {
+                let response = self.client.decode_ok_response(response).await?;
+                decode_response(response).map(|response| response.map(Output::Ready))
+            }
             status if status.as_u16() == OUTPUT_NOT_READY => Ok(response.map(|_| Output::NotReady)),
             _ => Err(status_error(response)),
         }

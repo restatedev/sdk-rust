@@ -1,4 +1,5 @@
-use crate::endpoint::{BoxedService, Endpoint, EndpointInner};
+use crate::codec::JournalValueCodec;
+use crate::endpoint::{BoxedJournalValueCodec, BoxedService, Endpoint, EndpointInner};
 use crate::service::{IntoServiceDefinition, ServiceDefinition};
 use restate_sdk_shared_core::{IdentityVerifier, KeyError};
 use std::collections::HashMap;
@@ -333,6 +334,7 @@ pub struct Builder {
     svcs: HashMap<String, BoxedService>,
     discovery_services: Vec<crate::discovery::Service>,
     identity_verifier: IdentityVerifier,
+    journal_value_codec: Option<BoxedJournalValueCodec>,
 }
 
 impl Builder {
@@ -384,12 +386,22 @@ impl Builder {
         Ok(self)
     }
 
+    /// Set a [`JournalValueCodec`] for all services of this endpoint, for example to encrypt
+    /// journal values. This disables payload non-determinism checks.
+    ///
+    /// Note: This API is in preview and subject to changes.
+    pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {
+        self.journal_value_codec = Some(BoxedJournalValueCodec::new(codec));
+        self
+    }
+
     /// Build the [`Endpoint`].
     pub fn build(self) -> Endpoint {
         Endpoint(Arc::new(EndpointInner {
             svcs: self.svcs,
             discovery_services: self.discovery_services,
             identity_verifier: self.identity_verifier,
+            journal_value_codec: self.journal_value_codec,
         }))
     }
 }

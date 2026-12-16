@@ -32,6 +32,7 @@
 //! - [Signals][crate::context::ContextSignals]: Named durable promises scoped to an invocation, for communication between invocations.
 //! - [Error Handling][crate::errors]: Restate retries failures infinitely. Use `TerminalError` to stop retries.
 //! - [Serialization][crate::serde]: The SDK serializes results to send them to the Server. Includes [Schema Generation and payload metadata](crate::serde::PayloadMetadata) for documentation & discovery.
+//! - [Journal Value Codec][crate::codec]: Transform journal values, for example to encrypt them (preview).
 //! - [Serving][crate::http_server]: Start an HTTP server to expose services.
 //!
 //! # SDK Overview
@@ -246,6 +247,7 @@
 pub mod endpoint;
 pub mod service;
 
+pub mod codec;
 pub mod configuration;
 pub mod context;
 pub mod discovery;
