@@ -32,13 +32,12 @@ impl RunExample {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt::init();
-    HttpServer::new(
+    serve(
         Endpoint::builder()
             .bind(RunExample(reqwest::Client::new()))
             .build(),
     )
-    .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-    .await;
+    .await
 }

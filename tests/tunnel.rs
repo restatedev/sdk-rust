@@ -1,4 +1,6 @@
 #![cfg(feature = "tunnel")]
+// Exercises the deprecated `Tunnel` builder end to end against the shared-core engine.
+#![allow(deprecated)]
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -15,8 +17,10 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use restate_sdk::prelude::{
-    Context, Endpoint, HandlerResult, IntoServiceDefinition, ServiceOptions, Tunnel, service,
+    ConnectOptions, Context, Endpoint, HandlerResult, IntoServiceDefinition, ServiceOptions,
+    Tunnel, TunnelConnection, service,
 };
+use restate_sdk::tunnel::TunnelServers;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -344,6 +348,118 @@ async fn established_connection_for(
         .expect("connect did not observe successful trailers")
         .unwrap()
         .unwrap()
+}
+
+/// A connect key (`rstcloudv1_` + base58 of a query string) for `env_key123`, signed by
+/// [`IDENTITY_SEED`].
+fn connect_key(api_key: Option<&str>) -> String {
+    let mut query = format!(
+        "envid=env_key123&region=eu.restate.cloud&signingkey={}",
+        identity_public_key()
+    );
+    if let Some(api_key) = api_key {
+        query.push_str(&format!("&apikey={api_key}"));
+    }
+    format!("rstcloudv1_{}", bs58::encode(query).into_string())
+}
+
+fn connect_options(address: SocketAddr, key: String) -> ConnectOptions {
+    ConnectOptions {
+        name: Some("greeter-test".into()),
+        key: Some(key),
+        servers: Some(TunnelServers::Explicit(vec![format!("http://{address}")])),
+        worker_id: Some("worker-test".into()),
+        ..ConnectOptions::default()
+    }
+}
+
+/// Connect with `options`, returning the connection and the credentials Cloud saw.
+async fn connect_with_key(
+    cloud: &mut FakeCloud,
+    endpoint: Endpoint,
+    options: ConnectOptions,
+) -> (TunnelConnection, HeaderMap) {
+    let connect =
+        AbortOnDropHandle::new(tokio::spawn(TunnelConnection::connect(endpoint, options)));
+    let handshake = cloud.handshake().await;
+    assert_eq!(handshake.status, StatusCode::OK);
+    handshake.trailers.send(ok_trailers()).unwrap();
+    let connection = tokio::time::timeout(TEST_TIMEOUT, connect)
+        .await
+        .expect("connect did not observe successful trailers")
+        .unwrap()
+        .unwrap();
+    (connection, handshake.credentials)
+}
+
+#[tokio::test]
+async fn connect_key_supplies_the_coordinates_and_the_token() {
+    let mut cloud = FakeCloud::start().await;
+    let options = connect_options(cloud.address, connect_key(Some("key_from_connect_key")));
+    let endpoint = Endpoint::builder().bind(DrainProbe).build();
+    let (connection, credentials) = connect_with_key(&mut cloud, endpoint, options).await;
+
+    assert_eq!(credentials["authorization"], "Bearer key_from_connect_key");
+    assert_eq!(credentials["environment-id"], "env_key123");
+    assert_eq!(credentials["tunnel-name"], "greeter-test");
+    assert_eq!(credentials["tunnel-worker-id"], "worker-test");
+    assert_eq!(connection.info().tunnel_name(), "greeter-test");
+
+    // The key's signing key verifies forwarded requests.
+    let response = cloud
+        .get("/http/h/9080/discover", identity_headers("/discover"))
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let mut wrong_key = identity_headers("/discover");
+    wrong_key.insert(
+        "x-restate-jwt-v1",
+        sign_identity_with_seed("/discover", &[0x7c; 32])
+            .parse()
+            .unwrap(),
+    );
+    let response = cloud.get("/http/h/9080/discover", wrong_key).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+
+    let close = connection.close();
+    cloud.wait_for_disconnect().await;
+    close.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_key_without_an_api_key_uses_the_auth_token_option() {
+    let mut cloud = FakeCloud::start().await;
+    let options = ConnectOptions {
+        auth_token: Some("token_from_options".into()),
+        ..connect_options(cloud.address, connect_key(None))
+    };
+    let (connection, credentials) =
+        connect_with_key(&mut cloud, Endpoint::builder().build(), options).await;
+    assert_eq!(credentials["authorization"], "Bearer token_from_options");
+    assert_eq!(credentials["environment-id"], "env_key123");
+
+    let shutdown = connection.shutdown_with_grace(Duration::from_secs(1));
+    cloud.wait_for_disconnect().await;
+    shutdown.await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_connect_key_is_rejected_before_dialing() {
+    let error = TunnelConnection::connect(
+        Endpoint::builder().build(),
+        ConnectOptions {
+            name: Some("greeter-test".into()),
+            key: Some("rstcloudv1_0OIl".into()),
+            ..ConnectOptions::default()
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("the key option"), "{error}");
+    assert!(
+        !error.contains("0OIl"),
+        "the key must not be echoed: {error}"
+    );
 }
 
 #[tokio::test]

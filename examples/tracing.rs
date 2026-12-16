@@ -17,7 +17,7 @@ impl Greeter {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,restate_sdk=debug".into());
     let replay_filter = restate_sdk::filter::ReplayAwareFilter;
@@ -28,7 +28,5 @@ async fn main() {
                 .with_filter(replay_filter),
         )
         .init();
-    HttpServer::new(Endpoint::builder().bind(Greeter).build())
-        .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-        .await;
+    serve(Endpoint::builder().bind(Greeter).build()).await
 }

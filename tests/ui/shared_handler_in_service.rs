@@ -17,11 +17,11 @@ impl SharedHandlerInService for SharedHandlerInServiceImpl {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
-    HttpServer::new(
+    serve(
         Endpoint::builder()
             .with_service(SharedHandlerInServiceImpl.serve())
             .build(),
     )
-        .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-        .await;
+    .await
+    .unwrap();
 }

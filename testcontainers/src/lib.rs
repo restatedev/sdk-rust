@@ -1,6 +1,6 @@
 use anyhow::Context;
 use futures::FutureExt;
-use restate_sdk::prelude::{Endpoint, HttpServer};
+use restate_sdk::prelude::{Endpoint, ServeOptions, serve_with_options};
 use serde::{Deserialize, Serialize};
 use testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers::{
@@ -104,9 +104,14 @@ impl StartedEndpoint {
         // Start endpoint server
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            HttpServer::new(endpoint)
-                .serve_with_cancel(listener, cancel_rx)
-                .await;
+            let options = ServeOptions {
+                listener: Some(listener),
+                shutdown_signal: Some(Box::pin(cancel_rx.map(|_| ()))),
+                ..Default::default()
+            };
+            if let Err(e) = serve_with_options(endpoint, options).await {
+                warn!("Endpoint server failed: {e}");
+            }
         });
 
         let client = reqwest::Client::builder().http2_prior_knowledge().build()?;

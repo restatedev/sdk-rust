@@ -33,6 +33,8 @@
 //! - [Error Handling][crate::errors]: Restate retries failures infinitely. Use `TerminalError` to stop retries.
 //! - [Serialization][crate::serde]: The SDK serializes results to send them to the Server. Includes [Schema Generation and payload metadata](crate::serde::PayloadMetadata) for documentation & discovery.
 //! - [Serving][crate::http_server]: Start an HTTP server to expose services.
+//! - Connecting to Restate Cloud: with the `tunnel` feature (Unix only), `connect` serves the
+//!   endpoint over outbound connections to Restate Cloud, with no inbound port to expose.
 //!
 //! # SDK Overview
 //!
@@ -65,11 +67,7 @@
 //! #[tokio::main]
 //! async fn main() {
 //!     #[cfg(feature = "http_server")]
-//!     {
-//!         HttpServer::new(Endpoint::builder().bind(MyService).build())
-//!             .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-//!             .await;
-//!     }
+//!     serve(Endpoint::builder().bind(MyService).build()).await.unwrap();
 //! }
 //! ```
 //!
@@ -81,7 +79,7 @@
 //! - Store dependencies (e.g. clients, config) as fields on the `struct` and access them via `&self`. The struct is shared (behind an [`Arc`](std::sync::Arc)) across all concurrent invocations, so use interior mutability (e.g. a [`Mutex`](std::sync::Mutex) or atomics) for any mutable state.
 //! - The parameter after `&self` is always a [`Context`](crate::context::Context) to interact with Restate.
 //!   The SDK stores the actions you do on the context in the Restate journal to make them durable.
-//! - Finally, create an HTTP endpoint and bind the service(s) to it — pass the value directly to [`bind`](crate::endpoint::Builder::bind), no `.serve()` needed. Listen on the specified port (here 9080) for connections and requests.
+//! - Finally, create an endpoint and bind the service(s) to it — pass the value directly to [`bind`](crate::endpoint::Builder::bind), no `.serve()` needed. Then [`serve`] it over HTTP on port 9080, or `connect` it to Restate Cloud (the `tunnel` feature).
 //!
 //! ## Virtual Objects
 //! [Virtual Objects](https://docs.restate.dev/concepts/services/#virtual-objects) and their handlers are defined similarly to services, with the following differences:
@@ -115,11 +113,7 @@
 //! #[tokio::main]
 //! async fn main() {
 //!     #[cfg(feature = "http_server")]
-//!     {
-//!         HttpServer::new(Endpoint::builder().bind(MyVirtualObject).build())
-//!             .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-//!             .await;
-//!     }
+//!     serve(Endpoint::builder().bind(MyVirtualObject).build()).await.unwrap();
 //! }
 //! ```
 //!
@@ -160,11 +154,7 @@
 //! #[tokio::main]
 //! async fn main() {
 //!     #[cfg(feature = "http_server")]
-//!     {
-//!         HttpServer::new(Endpoint::builder().bind(MyWorkflow).build())
-//!             .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-//!             .await;
-//!     }
+//!     serve(Endpoint::builder().bind(MyWorkflow).build()).await.unwrap();
 //! }
 //! ```
 //!
@@ -265,6 +255,11 @@ pub mod tunnel;
 
 #[cfg(all(feature = "tunnel", not(unix)))]
 compile_error!("the `tunnel` feature is supported only on Unix platforms");
+
+#[cfg(feature = "http_server")]
+pub use http_server::{ServeOptions, serve, serve_with_options};
+#[cfg(all(feature = "tunnel", unix))]
+pub use tunnel::{ConnectOptions, TunnelConnection, connect, connect_with_options};
 
 /// Re-export of the [`rand`] crate this SDK depends on.
 #[cfg(feature = "rand")]
@@ -457,11 +452,7 @@ pub use restate_sdk_macros::object;
 /// #[tokio::main]
 /// async fn main() {
 ///     #[cfg(feature = "http_server")]
-///     {
-///         HttpServer::new(Endpoint::builder().bind(SignupWorkflow).build())
-///             .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-///             .await;
-///     }
+///     serve(Endpoint::builder().bind(SignupWorkflow).build()).await.unwrap();
 /// }
 /// ```
 ///
@@ -571,13 +562,19 @@ pub use restate_sdk_macros::handler;
 /// Prelude contains all the useful imports you need to get started with Restate.
 pub mod prelude {
     #[cfg(feature = "http_server")]
+    #[allow(deprecated)]
     pub use crate::http_server::HttpServer;
+    #[cfg(feature = "http_server")]
+    pub use crate::http_server::{ServeOptions, serve, serve_with_options};
 
     #[cfg(feature = "lambda")]
     pub use crate::lambda::LambdaEndpoint;
 
     #[cfg(all(feature = "tunnel", unix))]
+    #[allow(deprecated)]
     pub use crate::tunnel::Tunnel;
+    #[cfg(all(feature = "tunnel", unix))]
+    pub use crate::tunnel::{ConnectOptions, TunnelConnection, connect, connect_with_options};
 
     pub use crate::context::{
         CallFuture, Context, ContextAwakeables, ContextClient, ContextPromises, ContextReadState,

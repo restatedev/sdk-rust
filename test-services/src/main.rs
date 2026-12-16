@@ -11,13 +11,12 @@ mod proxy;
 mod test_utils_service;
 mod virtual_object_command_interpreter;
 
-use restate_sdk::prelude::{Endpoint, HttpServer};
+use restate_sdk::prelude::{Endpoint, serve};
 use std::env;
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
-    let port = env::var("PORT").ok().unwrap_or("9080".to_string());
     let services = env::var("SERVICES").ok().unwrap_or("*".to_string());
 
     let mut builder = Endpoint::builder();
@@ -69,7 +68,8 @@ async fn main() {
         builder = builder.identity_key(&key).unwrap()
     }
 
-    HttpServer::new(builder.build())
-        .listen_and_serve(format!("0.0.0.0:{port}").parse().unwrap())
-        .await;
+    // Listens on PORT (default 9080) until SIGINT or SIGTERM.
+    serve(builder.build())
+        .await
+        .expect("the endpoint server failed");
 }
