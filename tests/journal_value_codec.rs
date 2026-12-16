@@ -346,10 +346,11 @@ async fn run_decode_failure_is_retryable() {
 }
 
 #[tokio::test]
-async fn empty_values_go_through_the_codec() {
+async fn empty_input_skips_the_codec_but_empty_output_does_not() {
+    // Restate requires an empty input for handlers that take no input.
     let messages = invoke(
         "unit",
-        vec![encode(&start(1, None)), encode(&input(enc("")))],
+        vec![encode(&start(1, None)), encode(&input(Bytes::new()))],
     )
     .await;
 

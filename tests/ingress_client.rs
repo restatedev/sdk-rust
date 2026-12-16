@@ -1739,8 +1739,22 @@ async fn journal_value_codec_encodes_requests_and_decodes_call_attach_and_output
         Output::Ready("ready".to_owned())
     );
 
+    // An empty body isn't encoded: Restate requires it for handlers that take no input.
+    capture.respond(invocation_response(
+        StatusCode::OK,
+        "inv",
+        br#"enc:"done""#.as_slice(),
+    ));
+    let response = client
+        .request::<(), String>(RequestTarget::service("Service", "unit"), ())
+        .call()
+        .await
+        .unwrap();
+    assert_eq!(response.into_body().unwrap(), "done");
+
     let requests = capture.take_requests();
     assert_eq!(requests[0].body().as_ref(), br#"enc:"in""#);
+    assert!(requests[3].body().is_empty());
 }
 
 #[tokio::test]

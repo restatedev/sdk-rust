@@ -583,11 +583,12 @@ impl<E, Req, Res> Request<E, Req, Res> {
             .map_err(|source| ClientError::Serialization {
                 source: Box::new(source),
             })?;
+        // An empty body isn't encoded: Restate requires it for handlers that take no input.
         let body = match &client.state.journal_value_codec {
-            Some(codec) => codec
+            Some(codec) if !body.is_empty() => codec
                 .encode(body)
                 .map_err(|source| ClientError::Serialization { source })?,
-            None => body,
+            _ => body,
         };
         let mut merged_headers = client.default_headers.as_ref().clone();
         for (name, value) in headers {

@@ -27,7 +27,8 @@ use std::future::Future;
 /// Setting a codec disables Restate's payload non-determinism checks, because encoded bytes can
 /// differ on replay (e.g. random IVs).
 ///
-/// Implementations must handle empty values: for example, `()` serializes to empty bytes.
+/// Empty handler input isn't encoded, because Restate requires it for handlers that take no
+/// input. Other empty values are: for example, a `()` handler output.
 ///
 /// Note: This API is in preview and subject to changes.
 ///
