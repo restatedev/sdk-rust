@@ -131,14 +131,9 @@ impl AwaitLoop {
                     waiting_run_proposal: true,
                     ..
                 }) => {
-                    // Input is closed, and some run closure is executing:
-                    // it will wake us up once it completes, and the next poll will propose it.
-                    //
-                    // TODO(release_run) with a future shared-core where "suspensions await all ongoing
-                    //  ctx.run()", this can also be a run that's not part of this await (e.g. the loser of a
-                    //  previous select!, kept or dropped by the user), which nobody polls.
-                    //  Once shared-core exposes a way to release an executing run, call it for the
-                    //  started-but-unfinished runs at the end of each await and on run future drop.
+                    // Input is closed, and a run closure of this await is executing (the VM only
+                    // checks the runs of the awaited future): it will wake us up once it completes,
+                    // and the next poll will propose it.
                     return Poll::Pending;
                 }
                 Ok(
