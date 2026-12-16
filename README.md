@@ -276,10 +276,10 @@ The Rust SDK is currently in active development, and might break across releases
 
 The compatibility with Restate is described in the following table:
 
-| Restate \ sdk-rust | 0.11 - 0.12 | 0.13 |
-|-------------------------|-------------|------|
-| 1.7                     | ✅          | ✅   |
-| 1.8                     | ✅          | ✅   |
+| Restate \ sdk-rust | 0.11 - 0.12 | 0.13 | 0.14 |
+|--------------------|-------------|------|------|
+| 1.7                | ✅          | ✅   | ✅   |
+| 1.8                | ✅          | ✅   | ✅   |
 
 ## Contributing
 
