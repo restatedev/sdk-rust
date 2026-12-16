@@ -1739,7 +1739,7 @@ async fn journal_value_codec_encodes_requests_and_decodes_call_attach_and_output
         Output::Ready("ready".to_owned())
     );
 
-    // An empty body isn't encoded: Restate requires it for handlers that take no input.
+    // An empty input is encoded too, and gets a content type.
     capture.respond(invocation_response(
         StatusCode::OK,
         "inv",
@@ -1754,7 +1754,31 @@ async fn journal_value_codec_encodes_requests_and_decodes_call_attach_and_output
 
     let requests = capture.take_requests();
     assert_eq!(requests[0].body().as_ref(), br#"enc:"in""#);
-    assert!(requests[3].body().is_empty());
+    assert_eq!(requests[3].body().as_ref(), b"enc:");
+    assert_eq!(requests[3].headers()[CONTENT_TYPE], "application/json");
+}
+
+#[tokio::test]
+async fn journal_value_codec_keeps_a_content_type_set_by_the_user() {
+    let (client, capture) = codec_client();
+    capture.respond(invocation_response(
+        StatusCode::OK,
+        "inv",
+        br#"enc:"done""#.as_slice(),
+    ));
+    let response = client
+        .request::<(), String>(RequestTarget::service("Service", "unit"), ())
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-custom"),
+        )
+        .call()
+        .await
+        .unwrap();
+    assert_eq!(response.into_body().unwrap(), "done");
+
+    let requests = capture.take_requests();
+    assert_eq!(requests[0].headers()[CONTENT_TYPE], "application/x-custom");
 }
 
 #[tokio::test]

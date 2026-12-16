@@ -360,25 +360,23 @@ async fn run_decode_failure_is_retryable() {
 }
 
 #[tokio::test]
-async fn empty_input_skips_the_codec_but_empty_output_does_not() {
-    // Restate requires an empty input for handlers that take no input.
-    let messages = invoke(
-        "unit",
-        vec![encode(&start(1, None)), encode(&input(Bytes::new()))],
-    )
-    .await;
+async fn empty_values_are_encoded_and_a_raw_empty_input_is_accepted() {
+    // An encoded empty input, and an empty one from a caller that sends no body.
+    for value in [enc(""), Bytes::new()] {
+        let messages = invoke("unit", vec![encode(&start(1, None)), encode(&input(value))]).await;
 
-    assert_eq!(
-        output(&messages),
-        output_command_message::Result::Value(Value { content: enc("") })
-    );
+        assert_eq!(
+            output(&messages),
+            output_command_message::Result::Value(Value { content: enc("") })
+        );
+    }
 }
 
 #[tokio::test]
-async fn empty_call_and_send_parameters_skip_the_codec() {
+async fn empty_call_and_send_parameters_are_encoded() {
     let messages = invoke(
         "calls",
-        vec![encode(&start(1, None)), encode(&input(Bytes::new()))],
+        vec![encode(&start(1, None)), encode(&input(enc("")))],
     )
     .await;
 
@@ -392,11 +390,57 @@ async fn empty_call_and_send_parameters_skip_the_codec() {
                 .parameter
         })
         .collect();
-    assert_eq!(sends, vec![Bytes::new(), enc("\"x\"")]);
+    assert_eq!(sends, vec![enc(""), enc("\"x\"")]);
     let call = find(&messages, MessageType::CallCommand)
         .decode_to::<CallCommandMessage>(0)
         .unwrap();
-    assert_eq!(call.parameter, Bytes::new());
+    assert_eq!(call.parameter, enc(""));
+}
+
+/// The inputs that discovery declares for `unit`, which takes no input, and `echo`, which does.
+async fn handler_inputs(endpoint: Endpoint) -> (serde_json::Value, serde_json::Value) {
+    let request = http::Request::builder()
+        .uri("/discover")
+        .header("accept", "application/vnd.restate.endpointmanifest.v2+json")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let body = endpoint
+        .handle(request)
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let input = |name: &str| {
+        manifest["services"][0]["handlers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["name"] == name)
+            .unwrap()["input"]
+            .clone()
+    };
+    (input("unit"), input("echo"))
+}
+
+#[tokio::test]
+async fn with_codec_no_input_handlers_accept_an_optional_body() {
+    let with_codec = Endpoint::builder()
+        .bind(Codec)
+        .journal_value_codec(PrefixCodec)
+        .build();
+    let (unit, echo) = handler_inputs(with_codec).await;
+    assert_eq!(
+        unit,
+        serde_json::json!({"contentType": "*/*", "required": false})
+    );
+    // A handler that takes input keeps it.
+    assert_eq!(echo["contentType"], "application/json");
+    assert_eq!(echo["required"], true);
+
+    let without_codec = Endpoint::builder().bind(Codec).build();
+    assert_eq!(handler_inputs(without_codec).await.0, serde_json::json!({}));
 }
 
 #[tokio::test]

@@ -360,7 +360,8 @@ impl Builder {
     }
 
     /// Set a [`JournalValueCodec`] for all services of this endpoint, for example to encrypt
-    /// journal values. This disables payload non-determinism checks.
+    /// journal values. This disables payload non-determinism checks, and handlers that take no input
+    /// accept an optional body of any content type.
     ///
     /// Note: This API is in preview and subject to changes.
     pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {
@@ -369,12 +370,28 @@ impl Builder {
     }
 
     /// Build the [`Endpoint`].
-    pub fn build(self) -> Endpoint {
+    pub fn build(mut self) -> Endpoint {
+        if self.journal_value_codec.is_some() {
+            accept_encoded_empty_input(&mut self.discovery_services);
+        }
         Endpoint(Arc::new(EndpointInner {
             svcs: self.svcs,
             discovery_services: self.discovery_services,
             identity_verifier: self.identity_verifier,
             journal_value_codec: self.journal_value_codec,
         }))
+    }
+}
+
+/// With a codec, an empty input is encoded to a non-empty body, which Restate rejects for handlers
+/// that take no input. So those handlers accept an optional body of any content type instead.
+fn accept_encoded_empty_input(services: &mut [crate::discovery::Service]) {
+    for handler in services.iter_mut().flat_map(|s| s.handlers.iter_mut()) {
+        if let Some(input) = &mut handler.input
+            && input.is_empty()
+        {
+            input.content_type = Some("*/*".to_owned());
+            input.required = Some(false);
+        }
     }
 }

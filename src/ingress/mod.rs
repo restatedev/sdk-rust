@@ -384,6 +384,7 @@ impl<E: RequestExecutor> ClientBuilder<E> {
     /// Sets a [`JournalValueCodec`] to encode request bodies and decode successful responses.
     ///
     /// Use the same codec as the services you call. A codec failure returns a [`ClientError`].
+    /// An encoded `()` input is sent as `application/json`.
     ///
     /// Note: This API is in preview and subject to changes.
     pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {
@@ -583,12 +584,11 @@ impl<E, Req, Res> Request<E, Req, Res> {
             .map_err(|source| ClientError::Serialization {
                 source: Box::new(source),
             })?;
-        // An empty body isn't encoded: Restate requires it for handlers that take no input.
         let body = match &client.state.journal_value_codec {
-            Some(codec) if !body.is_empty() => codec
+            Some(codec) => codec
                 .encode(body)
                 .map_err(|source| ClientError::Serialization { source })?,
-            _ => body,
+            None => body,
         };
         let mut merged_headers = client.default_headers.as_ref().clone();
         for (name, value) in headers {
@@ -613,6 +613,10 @@ impl<E, Req, Res> Request<E, Req, Res> {
                 let value = HeaderValue::try_from(metadata.content_type).map_err(request_error)?;
                 merged_headers.insert(CONTENT_TYPE, value);
             }
+        }
+        // Restate requires a content type with a non-empty body, e.g. an encoded empty input.
+        if !body.is_empty() && !merged_headers.contains_key(CONTENT_TYPE) {
+            merged_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
 
         let operation = match invoke_type {

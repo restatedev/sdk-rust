@@ -272,18 +272,6 @@ impl ContextInternal {
         self.encode_journal_value(value)
     }
 
-    /// Like [`Self::serialize_journal_value`], but leaves an empty input as is, because Restate
-    /// requires an empty body for handlers that take no input.
-    fn serialize_input<T: Serialize>(&self, syscall: &'static str, t: &T) -> Result<Bytes, Error> {
-        let value = t
-            .serialize()
-            .map_err(|e| Error::serialization(syscall, e))?;
-        if value.is_empty() {
-            return Ok(value);
-        }
-        self.encode_journal_value(value)
-    }
-
     fn encode_journal_value(&self, value: Bytes) -> Result<Bytes, Error> {
         match &self.journal_value_codec {
             Some(codec) => codec
@@ -360,7 +348,7 @@ impl ContextInternal {
 
         let ctx = self.clone();
         Either::Left(async move {
-            // An empty input isn't encoded: Restate requires it for handlers that take no input.
+            // An empty input is taken as is, for callers that send no body (e.g. curl).
             // Like a deserialization failure, an input decode failure is terminal.
             let codec = ctx
                 .journal_value_codec
@@ -566,7 +554,7 @@ impl ContextInternal {
         headers: Vec<(String, String)>,
         req: Req,
     ) -> impl CallFuture<Response = Res> + Send {
-        let input = self.serialize_input("call", &req);
+        let input = self.serialize_journal_value("call", &req);
         let mut inner_lock = must_lock!(self.inner);
 
         let mut target: Target = request_target.into();
@@ -651,7 +639,7 @@ impl ContextInternal {
         req: Req,
         delay: Option<Duration>,
     ) -> SendHandle {
-        let input = self.serialize_input("send", &req);
+        let input = self.serialize_journal_value("send", &req);
         let mut inner_lock = must_lock!(self.inner);
 
         let mut target: Target = request_target.into();

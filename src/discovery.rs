@@ -21,6 +21,11 @@ impl InputPayload {
         }
     }
 
+    /// Whether this is [`Self::empty`]: the handler takes no input.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content_type.is_none() && self.required.is_none() && self.json_schema.is_none()
+    }
+
     pub fn from_metadata<T: PayloadMetadata>() -> Self {
         let input_metadata = T::input_metadata();
         Self {
