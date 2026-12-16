@@ -7,10 +7,11 @@ use restate_sdk::codec::JournalValueCodec;
 use restate_sdk::prelude::*;
 use restate_sdk_shared_core::Version;
 use restate_sdk_shared_core::service_protocol::messages::{
-    ErrorMessage, InputCommandMessage, OutputCommandMessage, ProposeRunCompletionMessage,
-    RestateEncodableMessage, RunCommandMessage, RunCompletionNotificationMessage,
-    SetStateCommandMessage, StartMessage, Value, output_command_message,
-    propose_run_completion_message, run_completion_notification_message, start_message,
+    CallCommandMessage, ErrorMessage, InputCommandMessage, OneWayCallCommandMessage,
+    OutputCommandMessage, ProposeRunCompletionMessage, RestateEncodableMessage, RunCommandMessage,
+    RunCompletionNotificationMessage, SetStateCommandMessage, StartMessage, Value,
+    output_command_message, propose_run_completion_message, run_completion_notification_message,
+    start_message,
 };
 use restate_sdk_shared_core::service_protocol::{Decoder, Encoder, MessageType, RawMessage};
 use std::fmt;
@@ -74,6 +75,19 @@ impl Codec {
     #[handler]
     async fn unit(&self, _ctx: ObjectContext<'_>) -> HandlerResult<()> {
         Ok(())
+    }
+
+    #[handler]
+    async fn calls(&self, ctx: ObjectContext<'_>) -> HandlerResult<()> {
+        ctx.object_client::<CodecClient>("other").unit().send();
+        ctx.object_client::<CodecClient>("other")
+            .echo("x".to_string())
+            .send();
+        Ok(ctx
+            .object_client::<CodecClient>("other")
+            .unit()
+            .call()
+            .await?)
     }
 }
 
@@ -358,6 +372,31 @@ async fn empty_input_skips_the_codec_but_empty_output_does_not() {
         output(&messages),
         output_command_message::Result::Value(Value { content: enc("") })
     );
+}
+
+#[tokio::test]
+async fn empty_call_and_send_parameters_skip_the_codec() {
+    let messages = invoke(
+        "calls",
+        vec![encode(&start(1, None)), encode(&input(Bytes::new()))],
+    )
+    .await;
+
+    let sends: Vec<Bytes> = messages
+        .iter()
+        .filter(|m| m.ty() == MessageType::OneWayCallCommand)
+        .cloned()
+        .map(|m| {
+            m.decode_to::<OneWayCallCommandMessage>(0)
+                .unwrap()
+                .parameter
+        })
+        .collect();
+    assert_eq!(sends, vec![Bytes::new(), enc("\"x\"")]);
+    let call = find(&messages, MessageType::CallCommand)
+        .decode_to::<CallCommandMessage>(0)
+        .unwrap();
+    assert_eq!(call.parameter, Bytes::new());
 }
 
 #[tokio::test]
