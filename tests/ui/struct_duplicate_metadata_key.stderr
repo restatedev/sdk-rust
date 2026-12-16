@@ -1,0 +1,5 @@
+error: duplicate metadata key "team"
+ --> tests/ui/struct_duplicate_metadata_key.rs:6:39
+  |
+6 | #[service(metadata(team = "payments", "team" = "billing"))]
+  |                                       ^^^^^^

@@ -1,0 +1,5 @@
+error: expected a string literal as metadata value
+ --> tests/ui/struct_bad_metadata_value.rs:8:34
+  |
+8 |     #[handler(metadata(retries = 3))]
+  |                                  ^
