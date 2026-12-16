@@ -48,6 +48,11 @@ path = "examples/run.rs"
 required-features = ["http_server"]
 
 [[example]]
+name = "kms_codec"
+path = "examples/kms_codec.rs"
+required-features = ["http_server", "reqwest-client"]
+
+[[example]]
 name = "signals"
 path = "examples/signals.rs"
 required-features = ["http_server"]
@@ -171,6 +176,10 @@ trybuild = "1.0"
 reqwest = { version = "0.13", features = ["json"] }
 rand = "0.10"
 schemars = "1.2"
+# AWS KMS envelope encryption, for the kms_codec example
+aes-gcm = "0.10"
+aws-config = "1"
+aws-sdk-kms = "1"
 # Protocol messages, to drive an invocation through the endpoint in tests
 restate-sdk-shared-core = { version = "=8.7.4", features = ["_protocol"] }
 
