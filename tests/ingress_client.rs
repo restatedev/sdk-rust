@@ -1664,18 +1664,32 @@ async fn reqwest_alias_executes_and_buffers_an_http_exchange() {
 /// Adds a prefix on encode, and requires it on decode.
 struct PrefixCodec;
 
-impl restate_sdk::codec::JournalValueCodec for PrefixCodec {
-    type Error = FakeTransportError;
+#[derive(Debug)]
+struct CodecError(&'static str);
 
-    fn encode(&self, value: Bytes) -> Result<Bytes, FakeTransportError> {
+impl fmt::Display for CodecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "cannot {}", self.0)
+    }
+}
+
+impl Error for CodecError {}
+
+impl restate_sdk::codec::JournalValueCodec for PrefixCodec {
+    type Error = CodecError;
+
+    fn encode(&self, value: Bytes) -> Result<Bytes, CodecError> {
+        if value == "\"fail-encode\"" {
+            return Err(CodecError("encode"));
+        }
         Ok([b"enc:", value.as_ref()].concat().into())
     }
 
-    async fn decode(&self, value: Bytes) -> Result<Bytes, FakeTransportError> {
+    async fn decode(&self, value: Bytes) -> Result<Bytes, CodecError> {
         value
             .strip_prefix(b"enc:")
             .map(Bytes::copy_from_slice)
-            .ok_or(FakeTransportError("cannot decode"))
+            .ok_or(CodecError("decode"))
     }
 }
 
@@ -1747,4 +1761,21 @@ async fn journal_value_codec_decodes_only_ok_responses() {
     let error = expect_error(request().call().await.unwrap().into_body());
     assert!(matches!(error, ClientError::Status { .. }));
     assert_preserved_response(error, StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+}
+
+#[tokio::test]
+async fn journal_value_codec_encode_failure_sends_nothing() {
+    let (client, capture) = codec_client();
+
+    let error = expect_error(
+        client
+            .request::<String, String>(
+                RequestTarget::service("Service", "echo"),
+                "fail-encode".to_owned(),
+            )
+            .call()
+            .await,
+    );
+    assert!(matches!(error, ClientError::Serialization { .. }));
+    assert_eq!(capture.request_count(), 0);
 }

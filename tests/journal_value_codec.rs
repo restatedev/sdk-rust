@@ -70,6 +70,11 @@ impl Codec {
     async fn echo(&self, _ctx: ObjectContext<'_>, input: String) -> HandlerResult<String> {
         Ok(input)
     }
+
+    #[handler]
+    async fn unit(&self, _ctx: ObjectContext<'_>) -> HandlerResult<()> {
+        Ok(())
+    }
 }
 
 fn enc(json: &str) -> Bytes {
@@ -192,7 +197,7 @@ async fn replay_decodes_run_result_and_skips_payload_checks() {
         vec![
             encode(&start(4, None)),
             encode(&input(enc("\"new\""))),
-            // Encoding isn't deterministic (e.g. random IVs): the replayed value differs.
+            // The replayed bytes differ (e.g. random IVs): payload checks are off, so no mismatch.
             encode(&SetStateCommandMessage {
                 key: Bytes::from_static(b"k"),
                 value: Some(Value {
@@ -237,6 +242,10 @@ async fn input_decode_failure_is_terminal() {
         panic!("expected a failure output");
     };
     assert_eq!(failure.code, 400);
+    assert_eq!(
+        failure.message,
+        "Failed to decode input using journal value codec: cannot decode"
+    );
     find(&messages, MessageType::End);
 }
 
@@ -281,5 +290,63 @@ async fn output_encode_failure_is_retryable() {
         messages
             .iter()
             .all(|m| m.ty() != MessageType::OutputCommand)
+    );
+}
+
+#[tokio::test]
+async fn run_decode_failure_is_retryable() {
+    let messages = invoke(
+        "run",
+        vec![
+            encode(&start(4, None)),
+            encode(&input(enc("\"new\""))),
+            encode(&SetStateCommandMessage {
+                key: Bytes::from_static(b"k"),
+                value: Some(Value {
+                    content: enc("\"new\""),
+                }),
+                ..Default::default()
+            }),
+            encode(&RunCommandMessage {
+                result_completion_id: 1,
+                ..Default::default()
+            }),
+            encode(&RunCompletionNotificationMessage {
+                completion_id: 1,
+                result: Some(run_completion_notification_message::Result::Value(Value {
+                    content: Bytes::from_static(b"\"not encoded\""),
+                })),
+            }),
+        ],
+    )
+    .await;
+
+    let error = find(&messages, MessageType::Error)
+        .decode_to::<ErrorMessage>(0)
+        .unwrap();
+    assert_eq!(error.code, 500);
+    assert!(
+        error
+            .message
+            .starts_with("Journal value codec failed to decode")
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|m| m.ty() != MessageType::OutputCommand)
+    );
+}
+
+#[tokio::test]
+async fn empty_values_go_through_the_codec() {
+    let messages = invoke(
+        "unit",
+        vec![encode(&start(1, None)), encode(&input(enc("")))],
+    )
+    .await;
+
+    assert_eq!(
+        output(&messages),
+        output_command_message::Result::Value(Value { content: enc("") })
     );
 }

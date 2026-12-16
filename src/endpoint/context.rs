@@ -109,19 +109,24 @@ impl ContextInternalInner {
         self.handler_state.mark_error(e);
     }
 
-    /// Fails the invocation with a terminal error, because the input can't be read.
+    /// Fails the invocation with a terminal error, because the input can't be deserialized.
     fn fail_input(&mut self, err: TerminalError) {
-        let error_inner = ErrorInner::Deserialization {
+        let cause = ErrorInner::Deserialization {
             syscall: "input",
             err: err.0.clone().into(),
         };
+        self.fail_input_with_cause(err, cause);
+    }
+
+    /// Fails the invocation with a terminal error, because the input can't be read.
+    fn fail_input_with_cause(&mut self, err: TerminalError, cause: ErrorInner) {
         let _ = self.vm.sys_write_output(
             NonEmptyValue::Failure(err.into()),
             PayloadOptions::default(),
         );
         let _ = self.vm.sys_end();
         // This causes the trap, plus logs the error
-        self.handler_state.mark_error(error_inner.into());
+        self.handler_state.mark_error(cause.into());
     }
 
     pub(super) fn maybe_flip_span_replaying_field(&mut self) {
@@ -344,10 +349,18 @@ impl ContextInternal {
             {
                 Ok(input) => input,
                 Err(e) => {
-                    must_lock!(ctx.inner).fail_input(TerminalError::new_with_code(
-                        400,
-                        format!("Failed to decode input using journal value codec: {e}"),
-                    ));
+                    // Show the codec's own error, not the SDK error that wraps it.
+                    let message = match &e.0 {
+                        ErrorInner::JournalValueCodec { err, .. } => err.to_string(),
+                        other => other.to_string(),
+                    };
+                    must_lock!(ctx.inner).fail_input_with_cause(
+                        TerminalError::new_with_code(
+                            400,
+                            format!("Failed to decode input using journal value codec: {message}"),
+                        ),
+                        e.0,
+                    );
                     return TrapFuture::default().await;
                 }
             };

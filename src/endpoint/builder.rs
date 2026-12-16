@@ -360,7 +360,7 @@ impl Builder {
     }
 
     /// Set a [`JournalValueCodec`] for all services of this endpoint, for example to encrypt
-    /// journal values.
+    /// journal values. This disables payload non-determinism checks.
     ///
     /// Note: This API is in preview and subject to changes.
     pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {

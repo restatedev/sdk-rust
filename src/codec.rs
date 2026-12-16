@@ -21,6 +21,11 @@ use std::future::Future;
 /// [`Builder::journal_value_codec`]: crate::endpoint::Builder::journal_value_codec
 /// [`ClientBuilder::journal_value_codec`]: crate::ingress::ClientBuilder::journal_value_codec
 ///
+/// Every reader of these values must use the same codec: services, ingress clients, other SDKs.
+///
+/// Setting a codec disables Restate's payload non-determinism checks, because encoded bytes can
+/// differ on replay (e.g. random IVs).
+///
 /// Implementations must handle empty values: for example, `()` serializes to empty bytes.
 ///
 /// Note: This API is in preview and subject to changes.
@@ -46,10 +51,12 @@ use std::future::Future;
 pub trait JournalValueCodec: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
-    /// Encodes a serialized value. A failure fails the attempt, and Restate retries it.
+    /// Encodes a serialized value. In a handler, a failure fails the attempt, and Restate retries
+    /// it.
     fn encode(&self, value: Bytes) -> Result<Bytes, Self::Error>;
 
-    /// Decodes a value before deserialization. A failure fails the attempt, and Restate retries it,
-    /// except on the handler input, where it fails the invocation with a terminal error.
+    /// Decodes a value before deserialization. In a handler, a failure fails the attempt, and
+    /// Restate retries it, except on the handler input, where it fails the invocation with a
+    /// terminal error.
     fn decode(&self, value: Bytes) -> impl Future<Output = Result<Bytes, Self::Error>> + Send;
 }

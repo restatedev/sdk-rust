@@ -288,7 +288,7 @@ impl<E: RequestExecutor> Client<E> {
     }
 
     /// Decodes a 200 OK response body with the codec, if one is set.
-    async fn decode_journal_value(
+    async fn decode_ok_response(
         &self,
         response: HttpResponse<Bytes>,
     ) -> Result<HttpResponse<Bytes>, ClientError> {
@@ -378,7 +378,7 @@ impl<E: RequestExecutor> ClientBuilder<E> {
 
     /// Sets a [`JournalValueCodec`] to encode request bodies and decode successful responses.
     ///
-    /// Use the same codec as the services you call.
+    /// Use the same codec as the services you call. A codec failure returns a [`ClientError`].
     ///
     /// Note: This API is in preview and subject to changes.
     pub fn journal_value_codec(mut self, codec: impl JournalValueCodec) -> Self {
@@ -492,7 +492,7 @@ impl<E, Req, Res> Request<E, Req, Res> {
                 });
             }
         };
-        let response = client.decode_journal_value(response).await?;
+        let response = client.decode_ok_response(response).await?;
         let handle = client.invocation_handle(invocation_id);
         Ok(CallResponse { response, handle })
     }
@@ -751,6 +751,8 @@ impl<E, Res> CallResponse<E, Res> {
     }
 
     /// Get the http response with the raw payload
+    ///
+    /// With a [`JournalValueCodec`], the payload is already decoded.
     pub fn into_raw_http_response(self) -> HttpResponse<Bytes> {
         self.response
     }
@@ -872,7 +874,7 @@ where
         if response.status() != StatusCode::OK {
             return Err(status_error(response));
         }
-        let response = self.client.decode_journal_value(response).await?;
+        let response = self.client.decode_ok_response(response).await?;
         decode_response(response)
     }
 
@@ -887,7 +889,7 @@ where
             .await?;
         match response.status() {
             StatusCode::OK => {
-                let response = self.client.decode_journal_value(response).await?;
+                let response = self.client.decode_ok_response(response).await?;
                 decode_response(response).map(|response| response.map(Output::Ready))
             }
             status if status.as_u16() == OUTPUT_NOT_READY => Ok(response.map(|_| Output::NotReady)),
