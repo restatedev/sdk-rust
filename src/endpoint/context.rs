@@ -1002,9 +1002,10 @@ impl ContextInternal {
 ///
 /// TODO(release_run) the VM still considers a paused or dropped run as executing. With shared-core
 ///  8.7.4, this means that while such a run is around, the SDK doesn't send `AwaitingOn` anymore,
-///  so Restate doesn't suspend the invocation proactively, but only once the inactivity timeout
-///  closes the input. Once shared-core exposes a way to release an executing run, call it at the
-///  end of each await for the started but unfinished runs, and when dropping this future.
+///  so Restate can't suspend the invocation eagerly (to free its concurrency slot for queued
+///  invocations). It still suspends normally once the inactivity timeout closes the input.
+///  Once shared-core exposes a way to release an executing run, call it at the end of each await
+///  for the started but unfinished runs, and when dropping this future.
 struct RunFutureImpl<Run, Ret, RunFnFut> {
     run: RunCommand<Run, Ret, RunFnFut>,
     state: RunFutureState,
