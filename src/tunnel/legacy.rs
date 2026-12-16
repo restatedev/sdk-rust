@@ -1,16 +1,24 @@
-//! Operator configuration resolution and secret handling.
+//! Configuration of the deprecated [`Tunnel`](super::Tunnel): its field-by-field builder
+//! and the environment variables it has always read, including the unprefixed aliases
+//! (`RESTATE_ENVIRONMENT_ID`, `RESTATE_TUNNEL_NAME`, `RESTATE_SIGNING_PUBLIC_KEY`,
+//! `RESTATE_TUNNEL_SERVERS_SRV`, `RESTATE_TUNNEL_WORKER_ID`), which [`connect`](super::connect)
+//! does not read.
+//!
+//! Resolution, precedence and validation are unchanged. The result is handed to the
+//! restate-sdk-shared-core engine as a connect key built from the resolved coordinates,
+//! with the token, the tunnel servers and the worker id passed explicitly, so the engine
+//! reads nothing from the environment itself.
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
 
-use http::HeaderValue;
-use restate_sdk_shared_core::{IdentityVerifier, KeyError};
-
-use super::targets::{Discovery, TargetError, parse_server_address};
+use restate_sdk_shared_core::IdentityVerifier;
+use restate_sdk_shared_core::cloud_keys::{ConnectKey, KeyError as CloudKeyError};
+use restate_sdk_shared_core::tunnel::{
+    ConfigError as EngineConfigError, ConnectOptions as EngineConnectOptions, Servers, Token,
+    TunnelEngineOptions,
+};
 
 pub(crate) const TUNNEL_NAME_ENV: &str = "RESTATE_INPROC_TUNNEL_NAME";
 pub(crate) const ENVIRONMENT_ID_ENV: &str = "RESTATE_INPROC_ENVIRONMENT_ID";
@@ -29,8 +37,13 @@ pub(crate) const ENVIRONMENT_ID_ENV_ALIAS: &str = "RESTATE_ENVIRONMENT_ID";
 pub(crate) const SIGNING_PUBLIC_KEY_ENV_ALIAS: &str = "RESTATE_SIGNING_PUBLIC_KEY";
 pub(crate) const TUNNEL_SERVERS_SRV_ENV: &str = "RESTATE_TUNNEL_SERVERS_SRV";
 
-const MAX_AUTH_TOKEN_FILE_BYTES: u64 = 64 * 1024;
-const DEFAULT_WORKER_HOST_MAX_BYTES: usize = 96;
+/// The prefix of a Restate Cloud key (see restate-sdk-shared-core's `cloud_keys`).
+const CLOUD_KEY_PREFIX: &str = "rstcloudv1_";
+
+/// The region a synthesized connect key names when the configuration has none (explicit
+/// tunnel servers or an SRV name). It is never used to find servers: the legacy
+/// configuration always passes its servers explicitly.
+const UNKNOWN_REGION_DOMAIN: &str = "custom.restate.cloud";
 
 /// Unresolved tunnel configuration populated by the public builder.
 ///
@@ -66,17 +79,29 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    /// Apply operator environment fallbacks and perform all startup
-    /// validation, including the initial token-file read and signing-key parse.
-    pub(crate) fn resolve(&self) -> Result<ResolvedOptions, ConfigError> {
+    /// Apply the environment fallbacks and perform all startup validation, including
+    /// the initial token-file read and the signing-key parse.
+    pub(crate) fn resolve(&self) -> Result<TunnelEngineOptions, ConfigError> {
         self.resolve_with_env(|name| std::env::var_os(name))
     }
 
     fn resolve_with_env(
         &self,
         env: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<ResolvedOptions, ConfigError> {
-        let discovery = self.resolve_discovery(&env)?;
+    ) -> Result<TunnelEngineOptions, ConfigError> {
+        let options = self.connect_options_with_env(env)?;
+        // Everything is explicit by now: the engine must not consult the environment
+        // (for example RESTATE_CONNECT_KEY, which this configuration never read).
+        TunnelEngineOptions::resolve_with_env(options, |_| Ok(None)).map_err(ConfigError::Engine)
+    }
+
+    /// The engine's connect options for this configuration, before the engine's own
+    /// validation (server addresses, the token-file preflight).
+    fn connect_options_with_env(
+        &self,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<EngineConnectOptions, ConfigError> {
+        let (servers, region) = self.resolve_discovery(&env)?;
         let environment_id = option_or_env_string(
             self.environment_id.as_deref(),
             ENVIRONMENT_ID_ENV,
@@ -106,38 +131,41 @@ impl Config {
             "signing_public_key",
             &env,
         )?;
-        let identity_verifier = IdentityVerifier::new(&[signing_public_key.as_str()])
+        IdentityVerifier::new(&[signing_public_key.as_str()])
             .map_err(ConfigError::SigningPublicKey)?;
 
-        let tunnel_worker_id = match nonempty(self.tunnel_worker_id.as_deref()) {
-            Some(worker_id) => worker_id.to_owned(),
-            None => match env_string(TUNNEL_WORKER_ID_ENV, &env)? {
-                Some(worker_id) => worker_id,
-                None => default_tunnel_worker_id().to_owned(),
-            },
+        // `None` lets the engine generate its default (`<hostname>-<8 hex>`).
+        let worker_id = match nonempty(self.tunnel_worker_id.as_deref()) {
+            Some(worker_id) => Some(worker_id.to_owned()),
+            None => env_string(TUNNEL_WORKER_ID_ENV, &env)?,
         };
-        require_header_safe(&tunnel_worker_id, "tunnel_worker_id")?;
+        if let Some(worker_id) = &worker_id {
+            require_header_safe(worker_id, "tunnel_worker_id")?;
+        }
 
-        let auth_token = self.resolve_auth_token(&env)?;
-        // Fail initial token-file misconfiguration during preflight. Every dial
-        // calls the same method again and therefore observes Secret rotation.
-        auth_token.authorization_header()?;
-        install_identity_crypto_provider();
+        let token = self.resolve_auth_token(&env)?;
 
-        Ok(ResolvedOptions {
-            discovery,
-            environment_id,
-            auth_token,
-            identity_verifier: Arc::new(identity_verifier),
-            tunnel_name,
-            tunnel_worker_id,
+        let region_domain = match region {
+            Some(region) => format!("{region}.restate.cloud"),
+            None => UNKNOWN_REGION_DOMAIN.to_owned(),
+        };
+        let key = connect_key(&environment_id, &region_domain, &signing_public_key)?;
+
+        Ok(EngineConnectOptions {
+            name: Some(tunnel_name),
+            key: Some(key),
+            token: Some(token),
+            servers: Some(servers),
+            worker_id,
+            ..EngineConnectOptions::default()
         })
     }
 
+    /// The tunnel servers, and the region when one selected them.
     fn resolve_discovery(
         &self,
         env: &impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Discovery, ConfigError> {
+    ) -> Result<(Servers, Option<String>), ConfigError> {
         let explicit_region = nonempty(self.region.as_deref());
         let explicit_srv = nonempty(self.tunnel_servers_srv.as_deref());
         let explicit_servers = self.tunnel_servers.as_ref();
@@ -155,16 +183,13 @@ impl Config {
                 // region, even if empty, so configuration mistakes stay loud.
                 return Err(ConfigError::EmptyTunnelServers);
             }
-            let targets = addresses
-                .iter()
-                .map(|address| parse_server_address(address))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Discovery::Explicit(targets));
+            // The engine parses and validates each address.
+            return Ok((Servers::Explicit(addresses.clone()), None));
         }
 
         if let Some(srv) = explicit_srv {
             validate_srv_name(srv)?;
-            return Ok(Discovery::Srv(srv.to_owned()));
+            return Ok((Servers::Srv(srv.to_owned()), None));
         }
 
         // With no explicit builder discovery source, honour the unprefixed SRV
@@ -174,7 +199,7 @@ impl Config {
             && let Some(srv) = env_string(TUNNEL_SERVERS_SRV_ENV, env)?
         {
             validate_srv_name(&srv)?;
-            return Ok(Discovery::Srv(srv));
+            return Ok((Servers::Srv(srv), None));
         }
 
         let region = match explicit_region {
@@ -183,7 +208,7 @@ impl Config {
         }
         .ok_or(ConfigError::MissingDiscoverySource)?;
         validate_region(&region)?;
-        Ok(Discovery::Srv(srv_name_for_region(&region)))
+        Ok((Servers::Srv(srv_name_for_region(&region)), Some(region)))
     }
 
     /// Resolve the token source with the following precedence, highest first:
@@ -199,10 +224,10 @@ impl Config {
     fn resolve_auth_token(
         &self,
         env: &impl Fn(&str) -> Option<OsString>,
-    ) -> Result<AuthTokenSource, ConfigError> {
+    ) -> Result<Token, ConfigError> {
         if let Some(token) = nonempty(self.auth_token.as_deref()) {
             require_header_safe(token, "auth_token")?;
-            return Ok(AuthTokenSource::Literal(Arc::from(token)));
+            return Ok(Token::Literal(token.to_owned()));
         }
 
         if let Some(path) = self
@@ -210,88 +235,38 @@ impl Config {
             .as_deref()
             .filter(|path| !path.as_os_str().is_empty())
         {
-            return Ok(AuthTokenSource::File(Arc::new(path.to_owned())));
+            return Ok(Token::File(path.to_owned()));
         }
 
         if let Some(token) = env_string(AUTH_TOKEN_ENV, env)? {
             require_header_safe(&token, "auth_token")?;
-            return Ok(AuthTokenSource::Literal(Arc::from(token.as_str())));
+            return Ok(Token::Literal(token));
         }
 
         let path = env(AUTH_TOKEN_FILE_ENV)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .ok_or(ConfigError::MissingAuthToken)?;
-        Ok(AuthTokenSource::File(Arc::new(path)))
+        Ok(Token::File(path))
     }
 }
 
-/// Prefer RustCrypto when both backend features are enabled. jsonwebtoken
-/// cannot infer a provider when Cargo unifies both backend features, so install
-/// RustCrypto during preflight before any signed request can reach the
-/// shared-core verifier. An application-installed provider wins.
-fn install_identity_crypto_provider() {
-    #[cfg(feature = "rust_crypto")]
-    let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
-
-    #[cfg(all(not(feature = "rust_crypto"), feature = "aws_lc_rs"))]
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
-}
-
-/// Validated values shared by every connection attempt in one engine.
-#[derive(Clone)]
-pub(crate) struct ResolvedOptions {
-    pub(crate) discovery: Discovery,
-    pub(crate) environment_id: String,
-    pub(crate) auth_token: AuthTokenSource,
-    pub(crate) identity_verifier: Arc<IdentityVerifier>,
-    pub(crate) tunnel_name: String,
-    pub(crate) tunnel_worker_id: String,
-}
-
-impl fmt::Debug for ResolvedOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResolvedOptions")
-            .field("discovery", &self.discovery)
-            .field("environment_id", &self.environment_id)
-            .field("auth_token", &self.auth_token)
-            .field("identity_verifier", &"configured")
-            .field("tunnel_name", &self.tunnel_name)
-            .field("tunnel_worker_id", &self.tunnel_worker_id)
-            .finish()
-    }
-}
-
-/// A process-stable token source. File-backed sources reopen the path on every
-/// call so Kubernetes projected-Secret symlink swaps are observed.
-#[derive(Clone)]
-pub(crate) enum AuthTokenSource {
-    Literal(Arc<str>),
-    File(Arc<PathBuf>),
-}
-
-impl AuthTokenSource {
-    /// Read the current token and construct the sensitive Authorization value
-    /// for a connection attempt. The token itself has no `Display` or `Debug`
-    /// representation in this module.
-    pub(crate) fn authorization_header(&self) -> Result<HeaderValue, TokenError> {
-        match self {
-            Self::Literal(token) => authorization_header(token),
-            Self::File(path) => {
-                let token = read_token_file(path)?;
-                authorization_header(&token)
-            }
-        }
-    }
-}
-
-impl fmt::Debug for AuthTokenSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Literal(_) => f.debug_tuple("Literal").field(&Redacted).finish(),
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-        }
-    }
+/// The connect key for already-validated coordinates: `rstcloudv1_` followed by the
+/// base58 encoding of a query string (the format restate-sdk-shared-core's `cloud_keys`
+/// documents). It carries no API key: the token travels separately.
+fn connect_key(
+    environment_id: &str,
+    region_domain: &str,
+    signing_public_key: &str,
+) -> Result<String, ConfigError> {
+    // Every value is made of unreserved characters (validated above), so nothing needs
+    // percent-encoding.
+    let query =
+        format!("envid={environment_id}&region={region_domain}&signingkey={signing_public_key}");
+    let key = format!("{CLOUD_KEY_PREFIX}{}", bs58::encode(query).into_string());
+    // Check it here, so a failure names the configuration rather than "the key option".
+    ConnectKey::parse(&key).map_err(ConfigError::InvalidCoordinates)?;
+    Ok(key)
 }
 
 #[derive(Clone, Copy)]
@@ -300,79 +275,6 @@ struct Redacted;
 impl fmt::Debug for Redacted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
-    }
-}
-
-fn authorization_header(token: &str) -> Result<HeaderValue, TokenError> {
-    require_token_header_safe(token)?;
-    let mut bytes = Vec::with_capacity("Bearer ".len() + token.len());
-    bytes.extend_from_slice(b"Bearer ");
-    bytes.extend_from_slice(token.as_bytes());
-    let mut value = HeaderValue::from_bytes(&bytes).map_err(|_| TokenError::InvalidHeader)?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
-fn read_token_file(path: &Path) -> Result<String, TokenError> {
-    // `metadata` follows symlinks, which is required for Kubernetes projected
-    // Secrets. Checking before open avoids blocking on a configured FIFO.
-    let metadata = std::fs::metadata(path).map_err(|source| TokenError::Metadata {
-        path: path.to_owned(),
-        source,
-    })?;
-    if !metadata.is_file() {
-        return Err(TokenError::NotRegularFile(path.to_owned()));
-    }
-    if metadata.len() > MAX_AUTH_TOKEN_FILE_BYTES {
-        return Err(TokenError::TooLarge {
-            path: path.to_owned(),
-            size: metadata.len(),
-        });
-    }
-
-    let file = File::open(path).map_err(|source| TokenError::Open {
-        path: path.to_owned(),
-        source,
-    })?;
-    let opened_metadata = file.metadata().map_err(|source| TokenError::Metadata {
-        path: path.to_owned(),
-        source,
-    })?;
-    if !opened_metadata.is_file() {
-        return Err(TokenError::NotRegularFile(path.to_owned()));
-    }
-
-    // Bound the actual read as well as metadata. This catches files that grow
-    // between stat and read, and prevents an unbounded read after path races.
-    let mut bytes =
-        Vec::with_capacity(opened_metadata.len().min(MAX_AUTH_TOKEN_FILE_BYTES) as usize);
-    file.take(MAX_AUTH_TOKEN_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| TokenError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-    if bytes.len() as u64 > MAX_AUTH_TOKEN_FILE_BYTES {
-        return Err(TokenError::TooLarge {
-            path: path.to_owned(),
-            size: bytes.len() as u64,
-        });
-    }
-
-    let token = String::from_utf8(bytes).map_err(|_| TokenError::InvalidUtf8(path.to_owned()))?;
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(TokenError::Empty(path.to_owned()));
-    }
-    require_token_header_safe(token).map_err(|_| TokenError::InvalidFileHeader(path.to_owned()))?;
-    Ok(token.to_owned())
-}
-
-fn require_token_header_safe(value: &str) -> Result<(), TokenError> {
-    if header_safe(value) {
-        Ok(())
-    } else {
-        Err(TokenError::InvalidHeader)
     }
 }
 
@@ -486,42 +388,6 @@ pub(crate) fn srv_name_for_region(region: &str) -> String {
     format!("tunnel.{region}.restate.cloud")
 }
 
-fn default_tunnel_worker_id() -> &'static str {
-    static WORKER_ID: OnceLock<String> = OnceLock::new();
-    WORKER_ID.get_or_init(|| {
-        let host = hostname::get()
-            .ok()
-            .and_then(|host| host.into_string().ok())
-            .unwrap_or_else(|| "worker".to_owned());
-        let host = sanitize_worker_id_segment(&host);
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        format!("{host}-{}", &suffix[..8])
-    })
-}
-
-fn sanitize_worker_id_segment(value: &str) -> String {
-    let mut result = String::with_capacity(value.len().min(DEFAULT_WORKER_HOST_MAX_BYTES));
-    let mut last_was_dash = false;
-    for byte in value.bytes() {
-        let allowed = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-');
-        let byte = if allowed { byte } else { b'-' };
-        if byte == b'-' && last_was_dash {
-            continue;
-        }
-        result.push(char::from(byte));
-        last_was_dash = byte == b'-';
-        if result.len() == DEFAULT_WORKER_HOST_MAX_BYTES {
-            break;
-        }
-    }
-    let trimmed = result.trim_matches('-');
-    if trimmed.is_empty() {
-        "worker".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
     #[error("tunnel: {field} is required (pass the option or set {env})")]
@@ -556,53 +422,17 @@ pub(crate) enum ConfigError {
     #[error("tunnel: environment variable {0} is not valid UTF-8")]
     NonUnicodeEnvironment(&'static str),
     #[error("tunnel: invalid signing_public_key: {0}")]
-    SigningPublicKey(#[source] KeyError),
-    #[error(transparent)]
-    Target(#[from] TargetError),
-    #[error(transparent)]
-    Token(#[from] TokenError),
-}
-
-/// Token loading errors never contain the token value.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum TokenError {
-    #[error("tunnel: cannot inspect auth token file {path:?}: {source}")]
-    Metadata {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("tunnel: auth token file {0:?} is not a regular file")]
-    NotRegularFile(PathBuf),
-    #[error("tunnel: auth token file {path:?} is too large ({size} bytes; maximum is 65536)")]
-    TooLarge { path: PathBuf, size: u64 },
-    #[error("tunnel: cannot open auth token file {path:?}: {source}")]
-    Open {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("tunnel: cannot read auth token file {path:?}: {source}")]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("tunnel: auth token file {0:?} is not valid UTF-8")]
-    InvalidUtf8(PathBuf),
-    #[error("tunnel: auth token file {0:?} is empty after trimming")]
-    Empty(PathBuf),
-    #[error("tunnel: auth token contains characters that cannot travel in an HTTP header")]
-    InvalidHeader,
-    #[error(
-        "tunnel: auth token file {0:?} contains characters that cannot travel in an HTTP header"
-    )]
-    InvalidFileHeader(PathBuf),
+    SigningPublicKey(#[source] restate_sdk_shared_core::KeyError),
+    #[error("tunnel: invalid environment_id, region or signing_public_key: the value {0}")]
+    InvalidCoordinates(#[source] CloudKeyError),
+    #[error("tunnel: {0}")]
+    Engine(#[source] EngineConfigError),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use restate_sdk_shared_core::tunnel::{ConfigSource, TokenError};
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::fs;
@@ -621,25 +451,48 @@ mod tests {
         }
     }
 
+    fn env_map(values: &[(&str, &OsStr)]) -> HashMap<String, OsString> {
+        values
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// The engine's connect options, before the engine's own validation.
+    fn options_with(
+        config: &Config,
+        values: &[(&str, &OsStr)],
+    ) -> Result<EngineConnectOptions, ConfigError> {
+        let env = env_map(values);
+        config.connect_options_with_env(|name| env.get(name).cloned())
+    }
+
+    /// The fully resolved engine options.
     fn resolve_with(
         config: &Config,
         values: &[(&str, &OsStr)],
-    ) -> Result<ResolvedOptions, ConfigError> {
-        let env = values
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect::<HashMap<_, _>>();
+    ) -> Result<TunnelEngineOptions, ConfigError> {
+        let env = env_map(values);
         config.resolve_with_env(|name| env.get(name).cloned())
+    }
+
+    fn key_of(options: &EngineConnectOptions) -> ConnectKey {
+        ConnectKey::parse(options.key.as_deref().expect("a connect key")).unwrap()
     }
 
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "restate-rust-tunnel-options-{}",
-                uuid::Uuid::new_v4()
-            ));
+            let unique = format!(
+                "restate-rust-tunnel-legacy-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -658,10 +511,57 @@ mod tests {
     }
 
     #[test]
+    fn coordinates_travel_as_a_connect_key_without_an_api_key() {
+        let options = options_with(&valid_config(), &[]).unwrap();
+        let key = key_of(&options);
+        assert_eq!(key.environment_id, "env_abc123");
+        assert_eq!(key.region, "us.restate.cloud");
+        assert_eq!(key.signing_public_key, SIGNING_KEY);
+        assert_eq!(key.api_key, None);
+        assert_eq!(options.token, Some(Token::Literal("key_xyz.secret".into())));
+        assert_eq!(
+            options.servers,
+            Some(Servers::Srv(srv_name_for_region("us")))
+        );
+
+        let engine = resolve_with(&valid_config(), &[]).unwrap();
+        assert_eq!(engine.name, "greeter-abc123");
+        assert_eq!(engine.environment_id, "env_abc123");
+        assert_eq!(engine.region, "us.restate.cloud");
+        assert_eq!(engine.source, ConfigSource::Code);
+    }
+
+    #[test]
+    fn explicit_servers_resolve_without_a_region() {
+        let mut config = valid_config();
+        config.region = None;
+        config.tunnel_servers = Some(vec!["http://127.0.0.1:19080".into()]);
+        let options = options_with(&config, &[]).unwrap();
+        assert_eq!(key_of(&options).region, UNKNOWN_REGION_DOMAIN);
+        assert_eq!(
+            options.servers,
+            Some(Servers::Explicit(vec!["http://127.0.0.1:19080".into()]))
+        );
+        resolve_with(&config, &[]).unwrap();
+    }
+
+    #[test]
+    fn the_engine_does_not_read_the_connect_key_variable() {
+        // The deprecated configuration never read RESTATE_CONNECT_KEY; its own
+        // coordinates are what the engine connects with.
+        let options = options_with(
+            &valid_config(),
+            &[("RESTATE_CONNECT_KEY", OsStr::new("rstcloudv1_bogus"))],
+        )
+        .unwrap();
+        assert_eq!(key_of(&options).environment_id, "env_abc123");
+    }
+
+    #[test]
     fn explicit_values_override_environment_and_empty_values_fall_back() {
         let mut config = valid_config();
         config.tunnel_name = Some(String::new());
-        let options = resolve_with(
+        let options = options_with(
             &config,
             &[
                 (TUNNEL_NAME_ENV, OsStr::new("from-env")),
@@ -673,46 +573,46 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(options.tunnel_name, "from-env");
-        assert_eq!(options.environment_id, "env_abc123");
-        assert_eq!(options.discovery, Discovery::Srv(srv_name_for_region("us")));
-        assert_eq!(options.tunnel_worker_id, "worker-test");
+        assert_eq!(options.name.as_deref(), Some("from-env"));
+        assert_eq!(key_of(&options).environment_id, "env_abc123");
+        assert_eq!(
+            options.servers,
+            Some(Servers::Srv(srv_name_for_region("us")))
+        );
+        assert_eq!(options.worker_id.as_deref(), Some("worker-test"));
     }
 
     #[test]
     fn operator_only_configuration_resolves() {
         let temp = TempDir::new();
         let token = temp.file("token", b"key_from_file\n");
-        let config = Config::default();
-        let options = resolve_with(
-            &config,
-            &[
-                (TUNNEL_NAME_ENV, OsStr::new("greeter-5b8c7d9f4")),
-                (ENVIRONMENT_ID_ENV, OsStr::new("env_abc123")),
-                (CLOUD_REGION_ENV, OsStr::new("eu")),
-                (SIGNING_PUBLIC_KEY_ENV, OsStr::new(SIGNING_KEY)),
-                (AUTH_TOKEN_FILE_ENV, token.as_os_str()),
-                (TUNNEL_WORKER_ID_ENV, OsStr::new("worker-1")),
-            ],
-        )
-        .unwrap();
+        let values = [
+            (TUNNEL_NAME_ENV, OsStr::new("greeter-5b8c7d9f4")),
+            (ENVIRONMENT_ID_ENV, OsStr::new("env_abc123")),
+            (CLOUD_REGION_ENV, OsStr::new("eu")),
+            (SIGNING_PUBLIC_KEY_ENV, OsStr::new(SIGNING_KEY)),
+            (AUTH_TOKEN_FILE_ENV, token.as_os_str()),
+            (TUNNEL_WORKER_ID_ENV, OsStr::new("worker-1")),
+        ];
+        let options = options_with(&Config::default(), &values).unwrap();
 
-        assert_eq!(options.discovery, Discovery::Srv(srv_name_for_region("eu")));
-        assert_eq!(options.tunnel_name, "greeter-5b8c7d9f4");
-        assert_eq!(options.tunnel_worker_id, "worker-1");
         assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_from_file"
+            options.servers,
+            Some(Servers::Srv(srv_name_for_region("eu")))
         );
+        assert_eq!(options.name.as_deref(), Some("greeter-5b8c7d9f4"));
+        assert_eq!(options.worker_id.as_deref(), Some("worker-1"));
+        assert_eq!(options.token, Some(Token::File(token.clone())));
+        // The engine's preflight reads the file.
+        resolve_with(&Config::default(), &values).unwrap();
     }
 
     #[test]
     fn cloud_injected_unprefixed_env_resolves() {
         // Mirror exactly the unprefixed variables Restate Cloud injects into a
         // deployed container, with no builder options and no RESTATE_INPROC_*.
-        let config = Config::default();
-        let options = resolve_with(
-            &config,
+        let options = options_with(
+            &Config::default(),
             &[
                 (
                     ENVIRONMENT_ID_ENV_ALIAS,
@@ -729,16 +629,16 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(options.environment_id, "env_201kxe0kdaynq7h1fsn2chhcbwb");
-        assert_eq!(options.tunnel_name, "my-tunnel");
         assert_eq!(
-            options.discovery,
-            Discovery::Srv("tunnel.eu.restate.cloud".into())
+            key_of(&options).environment_id,
+            "env_201kxe0kdaynq7h1fsn2chhcbwb"
         );
+        assert_eq!(options.name.as_deref(), Some("my-tunnel"));
         assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_from_env"
+            options.servers,
+            Some(Servers::Srv("tunnel.eu.restate.cloud".into()))
         );
+        assert_eq!(options.token, Some(Token::Literal("key_from_env".into())));
     }
 
     #[test]
@@ -747,7 +647,7 @@ mod tests {
         config.environment_id = None;
         config.tunnel_name = None;
         config.signing_public_key = None;
-        let options = resolve_with(
+        let options = options_with(
             &config,
             &[
                 (ENVIRONMENT_ID_ENV, OsStr::new("env_primary")),
@@ -762,8 +662,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(options.environment_id, "env_primary");
-        assert_eq!(options.tunnel_name, "primary-name");
+        assert_eq!(key_of(&options).environment_id, "env_primary");
+        assert_eq!(options.name.as_deref(), Some("primary-name"));
     }
 
     #[test]
@@ -772,7 +672,7 @@ mod tests {
         // and wins over an injected region.
         let mut config = valid_config();
         config.region = None;
-        let options = resolve_with(
+        let options = options_with(
             &config,
             &[
                 (
@@ -784,13 +684,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            options.discovery,
-            Discovery::Srv("tunnel.eu.restate.cloud".into())
+            options.servers,
+            Some(Servers::Srv("tunnel.eu.restate.cloud".into()))
         );
 
         // A builder region beats the env SRV name.
         let mut config = valid_config();
-        let options = resolve_with(
+        let options = options_with(
             &config,
             &[(
                 TUNNEL_SERVERS_SRV_ENV,
@@ -798,12 +698,15 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(options.discovery, Discovery::Srv(srv_name_for_region("us")));
+        assert_eq!(
+            options.servers,
+            Some(Servers::Srv(srv_name_for_region("us")))
+        );
 
         // An invalid env SRV name is rejected like an explicit one.
         config.region = None;
         assert!(matches!(
-            resolve_with(&config, &[(TUNNEL_SERVERS_SRV_ENV, OsStr::new("bad srv"))]),
+            options_with(&config, &[(TUNNEL_SERVERS_SRV_ENV, OsStr::new("bad srv"))]),
             Err(ConfigError::InvalidSrvName(_))
         ));
     }
@@ -813,16 +716,16 @@ mod tests {
         let mut config = valid_config();
         config.region = None;
         config.tunnel_servers_srv = Some("tunnel.dev.example.cloud".into());
-        let options = resolve_with(&config, &[(CLOUD_REGION_ENV, OsStr::new("eu"))]).unwrap();
+        let options = options_with(&config, &[(CLOUD_REGION_ENV, OsStr::new("eu"))]).unwrap();
         assert_eq!(
-            options.discovery,
-            Discovery::Srv("tunnel.dev.example.cloud".into())
+            options.servers,
+            Some(Servers::Srv("tunnel.dev.example.cloud".into()))
         );
 
         config.tunnel_servers_srv = None;
         config.tunnel_servers = Some(Vec::new());
         assert!(matches!(
-            resolve_with(&config, &[(CLOUD_REGION_ENV, OsStr::new("eu"))]),
+            options_with(&config, &[(CLOUD_REGION_ENV, OsStr::new("eu"))]),
             Err(ConfigError::EmptyTunnelServers)
         ));
     }
@@ -833,7 +736,7 @@ mod tests {
             let mut config = valid_config();
             config.region = Some(region.into());
             assert!(matches!(
-                config.resolve(),
+                options_with(&config, &[]),
                 Err(ConfigError::InvalidRegion(_))
             ));
         }
@@ -841,28 +744,28 @@ mod tests {
         let mut config = valid_config();
         config.environment_id = Some("abc123".into());
         assert!(matches!(
-            config.resolve(),
+            options_with(&config, &[]),
             Err(ConfigError::InvalidEnvironmentId)
         ));
 
         let mut config = valid_config();
         config.tunnel_name = Some("bad/name".into());
         assert!(matches!(
-            config.resolve(),
+            options_with(&config, &[]),
             Err(ConfigError::InvalidTunnelName)
         ));
 
         let mut config = valid_config();
         config.tunnel_worker_id = Some("worker id".into());
         assert!(matches!(
-            config.resolve(),
+            options_with(&config, &[]),
             Err(ConfigError::InvalidHeaderValue("tunnel_worker_id"))
         ));
 
         let mut config = valid_config();
         config.signing_public_key = Some("publickeyv1_not-base58!".into());
         assert!(matches!(
-            config.resolve(),
+            options_with(&config, &[]),
             Err(ConfigError::SigningPublicKey(_))
         ));
     }
@@ -872,13 +775,13 @@ mod tests {
         let mut config = valid_config();
         config.region = None;
         assert!(matches!(
-            resolve_with(&config, &[(CLOUD_REGION_ENV, OsStr::new(""))]),
+            options_with(&config, &[(CLOUD_REGION_ENV, OsStr::new(""))]),
             Err(ConfigError::MissingDiscoverySource)
         ));
 
         let mut config = valid_config();
         config.environment_id = None;
-        let error = resolve_with(&config, &[(ENVIRONMENT_ID_ENV, OsStr::new(""))])
+        let error = options_with(&config, &[(ENVIRONMENT_ID_ENV, OsStr::new(""))])
             .unwrap_err()
             .to_string();
         assert!(error.contains(ENVIRONMENT_ID_ENV));
@@ -886,23 +789,24 @@ mod tests {
         let mut config = valid_config();
         config.auth_token = None;
         assert!(matches!(
-            resolve_with(&config, &[(AUTH_TOKEN_FILE_ENV, OsStr::new(""))]),
+            options_with(&config, &[(AUTH_TOKEN_FILE_ENV, OsStr::new(""))]),
             Err(ConfigError::MissingAuthToken)
         ));
 
         let mut config = valid_config();
         config.tunnel_servers_srv = Some("other.example".into());
         assert!(matches!(
-            resolve_with(&config, &[]),
+            options_with(&config, &[]),
             Err(ConfigError::MultipleDiscoverySources)
         ));
 
+        // The engine validates explicit server addresses.
         let mut config = valid_config();
         config.region = None;
         config.tunnel_servers = Some(vec!["good.example:9080".into(), "no-port".into()]);
         assert!(matches!(
             resolve_with(&config, &[]),
-            Err(ConfigError::Target(_))
+            Err(ConfigError::Engine(EngineConfigError::Servers(_)))
         ));
     }
 
@@ -911,7 +815,7 @@ mod tests {
         let mut config = valid_config();
         config.environment_id = None;
         assert!(matches!(
-            resolve_with(
+            options_with(
                 &config,
                 &[(ENVIRONMENT_ID_ENV, OsStr::new("not-an-environment"))]
             ),
@@ -921,23 +825,22 @@ mod tests {
         let mut config = valid_config();
         config.tunnel_worker_id = None;
         assert!(matches!(
-            resolve_with(&config, &[(TUNNEL_WORKER_ID_ENV, OsStr::new("worker id"))]),
+            options_with(&config, &[(TUNNEL_WORKER_ID_ENV, OsStr::new("worker id"))]),
             Err(ConfigError::InvalidHeaderValue("tunnel_worker_id"))
         ));
+
+        // Without a worker id anywhere, the engine generates one.
+        let options = options_with(&config, &[]).unwrap();
+        assert_eq!(options.worker_id, None);
     }
 
     #[test]
     fn explicit_token_wins_without_touching_the_file() {
         let config = valid_config();
-        let options = resolve_with(
-            &config,
-            &[(AUTH_TOKEN_FILE_ENV, OsStr::new("/does/not/exist"))],
-        )
-        .unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_xyz.secret"
-        );
+        let values = [(AUTH_TOKEN_FILE_ENV, OsStr::new("/does/not/exist"))];
+        let options = options_with(&config, &values).unwrap();
+        assert_eq!(options.token, Some(Token::Literal("key_xyz.secret".into())));
+        resolve_with(&config, &values).unwrap();
     }
 
     #[test]
@@ -946,28 +849,23 @@ mod tests {
         let mut config = valid_config();
         config.auth_token = None;
         let options =
-            resolve_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("key_from_env"))]).unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_from_env"
-        );
+            options_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("key_from_env"))]).unwrap();
+        assert_eq!(options.token, Some(Token::Literal("key_from_env".into())));
 
         // An explicit builder token file beats the environment token.
         let temp = TempDir::new();
+        let path = temp.file("token", b"key_from_file\n");
         let mut config = valid_config();
         config.auth_token = None;
-        config.auth_token_file = Some(temp.file("token", b"key_from_file\n"));
+        config.auth_token_file = Some(path.clone());
         let options =
-            resolve_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("key_from_env"))]).unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_from_file"
-        );
+            options_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("key_from_env"))]).unwrap();
+        assert_eq!(options.token, Some(Token::File(path)));
 
         // The direct environment token beats the token-file environment variable.
         let mut config = valid_config();
         config.auth_token = None;
-        let options = resolve_with(
+        let options = options_with(
             &config,
             &[
                 (AUTH_TOKEN_ENV, OsStr::new("key_from_env")),
@@ -975,75 +873,15 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer key_from_env"
-        );
+        assert_eq!(options.token, Some(Token::Literal("key_from_env".into())));
 
         // A header-unsafe environment token is rejected during preflight.
         let mut config = valid_config();
         config.auth_token = None;
         assert!(matches!(
-            resolve_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("bad token"))]),
+            options_with(&config, &[(AUTH_TOKEN_ENV, OsStr::new("bad token"))]),
             Err(ConfigError::InvalidHeaderValue("auth_token"))
         ));
-    }
-
-    #[test]
-    fn token_file_is_reopened_for_rotation_and_transient_failure() {
-        let temp = TempDir::new();
-        let path = temp.file("token", b"first\n");
-        let mut config = valid_config();
-        config.auth_token = None;
-        config.auth_token_file = Some(path.clone());
-        let options = config.resolve().unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer first"
-        );
-
-        fs::write(&path, b"second\n").unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer second"
-        );
-        fs::remove_file(&path).unwrap();
-        assert!(options.auth_token.authorization_header().is_err());
-        fs::write(&path, b"third").unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer third"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn token_file_follows_projected_secret_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let temp = TempDir::new();
-        fs::create_dir(temp.0.join("..2026_01")).unwrap();
-        fs::write(temp.0.join("..2026_01/token"), b"first").unwrap();
-        symlink("..2026_01", temp.0.join("..data")).unwrap();
-        symlink("..data/token", temp.0.join("token")).unwrap();
-
-        let mut config = valid_config();
-        config.auth_token = None;
-        config.auth_token_file = Some(temp.0.join("token"));
-        let options = config.resolve().unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer first"
-        );
-
-        fs::create_dir(temp.0.join("..2026_02")).unwrap();
-        fs::write(temp.0.join("..2026_02/token"), b"second").unwrap();
-        symlink("..2026_02", temp.0.join("..data-next")).unwrap();
-        fs::rename(temp.0.join("..data-next"), temp.0.join("..data")).unwrap();
-        assert_eq!(
-            options.auth_token.authorization_header().unwrap(),
-            "Bearer second"
-        );
     }
 
     #[test]
@@ -1058,50 +896,35 @@ mod tests {
             let mut config = valid_config();
             config.auth_token = None;
             config.auth_token_file = Some(temp.file(name, contents));
-            assert!(config.resolve().is_err());
+            assert!(resolve_with(&config, &[]).is_err());
         }
 
         let mut config = valid_config();
         config.auth_token = None;
         config.auth_token_file = Some(temp.file("large", &vec![b'x'; 65_537]));
         assert!(matches!(
-            config.resolve(),
-            Err(ConfigError::Token(TokenError::TooLarge { .. }))
+            resolve_with(&config, &[]),
+            Err(ConfigError::Engine(EngineConfigError::Token(
+                TokenError::TooLarge { .. }
+            )))
         ));
 
         config.auth_token_file = Some(temp.0.clone());
         assert!(matches!(
-            config.resolve(),
-            Err(ConfigError::Token(TokenError::NotRegularFile(_)))
+            resolve_with(&config, &[]),
+            Err(ConfigError::Engine(EngineConfigError::Token(
+                TokenError::NotRegularFile(_)
+            )))
         ));
     }
 
     #[test]
     fn secret_debug_output_is_redacted() {
         let config = valid_config();
-        let options = config.resolve().unwrap();
-        let output = format!("{config:?} {options:?}");
+        let options = options_with(&config, &[]).unwrap();
+        let engine = resolve_with(&config, &[]).unwrap();
+        let output = format!("{config:?} {options:?} {engine:?}");
         assert!(!output.contains("key_xyz.secret"));
         assert!(output.contains("REDACTED"));
-    }
-
-    #[test]
-    fn default_worker_id_is_process_stable_and_header_safe() {
-        let mut config = valid_config();
-        config.tunnel_worker_id = None;
-        let first = resolve_with(&config, &[]).unwrap().tunnel_worker_id;
-        let second = resolve_with(&config, &[]).unwrap().tunnel_worker_id;
-        assert_eq!(first, second);
-        assert!(header_safe(&first));
-    }
-
-    #[test]
-    fn sanitizes_worker_host_segments() {
-        assert_eq!(
-            sanitize_worker_id_segment(" pod name / one "),
-            "pod-name-one"
-        );
-        assert_eq!(sanitize_worker_id_segment("///"), "worker");
-        assert_eq!(sanitize_worker_id_segment("a---b"), "a-b");
     }
 }

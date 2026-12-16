@@ -216,20 +216,22 @@ impl Endpoint {
         self.handle_with_verifier(req, options, &self.0.identity_verifier)
     }
 
+    /// Handle a request forwarded by the Restate Cloud tunnel. The tunnel engine has
+    /// already verified the request identity against the environment's signing key, so
+    /// the endpoint's own identity keys do not apply here.
     #[cfg(feature = "tunnel")]
     pub(crate) fn handle_tunnel<
         B: Body<Data = Bytes, Error: Into<BoxError> + Send> + Send + 'static,
     >(
         &self,
         req: http::Request<B>,
-        identity_verifier: &IdentityVerifier,
     ) -> http::Response<ResponseBody> {
         self.handle_with_verifier(
             req,
             HandleOptions {
                 protocol_mode: ProtocolMode::BidiStream,
             },
-            identity_verifier,
+            &IdentityVerifier::default(),
         )
     }
 
@@ -751,28 +753,16 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_uses_only_its_identity_verifier() {
+    fn tunnel_bypasses_the_endpoint_identity_keys() {
         let endpoint = Endpoint::builder()
             .identity_key(IDENTITY_KEY)
             .unwrap()
             .build();
 
-        let response = endpoint.handle_tunnel(discovery_request(), &IdentityVerifier::default());
+        let response = endpoint.handle_tunnel(discovery_request());
         assert_eq!(response.status(), 200);
 
         let response = endpoint.handle(discovery_request());
         assert_eq!(response.status(), 401);
-    }
-
-    #[test]
-    fn tunnel_applies_its_identity_verifier() {
-        let endpoint = Endpoint::builder().build();
-        let identity_verifier = IdentityVerifier::new(&[IDENTITY_KEY]).unwrap();
-
-        let response = endpoint.handle_tunnel(discovery_request(), &identity_verifier);
-        assert_eq!(response.status(), 401);
-
-        let response = endpoint.handle(discovery_request());
-        assert_eq!(response.status(), 200);
     }
 }

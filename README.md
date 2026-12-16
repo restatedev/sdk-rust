@@ -22,7 +22,7 @@ Add Restate and Tokio as dependencies:
 
 ```toml
 [dependencies]
-restate-sdk = "0.8"
+restate-sdk = "0.14"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -42,18 +42,35 @@ impl Greeter {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     // To enable logging/tracing
     // tracing_subscriber::fmt::init();
-    HttpServer::new(
-        Endpoint::builder()
-            .bind(Greeter)
-            .build(),
-    )
-    .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-    .await;
+    serve(Endpoint::builder().bind(Greeter).build()).await
 }
 ```
+
+### Serving
+
+`serve` listens on port 9080 (or the `PORT` environment variable) over HTTP/2 until the process
+receives `SIGINT` or `SIGTERM`, then gives open connections up to 10 seconds to finish. Use
+`serve_with_options` to choose the port, pass a listener you bound yourself, or stop on a signal
+of your own:
+
+```rust
+serve_with_options(
+    Endpoint::builder().bind(Greeter).build(),
+    ServeOptions {
+        port: Some(9081),
+        ..Default::default()
+    },
+)
+.await?;
+```
+
+`serve` replaces `HttpServer`, which is deprecated: `HttpServer::new(endpoint).listen_and_serve(addr)`
+becomes `serve(endpoint)` (or `serve_with_options` with `ServeOptions { port, listener,
+shutdown_signal }`). Unlike `HttpServer`, `serve` also stops on `SIGTERM` and returns bind errors
+instead of panicking.
 
 ## Calling services through ingress
 
@@ -62,7 +79,7 @@ The impl-block service macros also generate a typed ingress client for each serv
 
 ```toml
 [dependencies]
-restate-sdk = { version = "0.11", features = ["reqwest-client"] }
+restate-sdk = { version = "0.14", features = ["reqwest-client"] }
 ```
 
 `ReqwestClient` is an alias for the transport-neutral `Client<reqwest::Client>`. Connect it to a
@@ -118,36 +135,75 @@ Every request the scoped client issues (and its workflow `handle()` lookup) runs
 let greeter = GreeterIngressClient::scoped_client(client, "prod");
 ```
 
-## Connecting through a Restate Cloud tunnel
+## Connecting to Restate Cloud
 
-The optional Unix-only in-process tunnel lets a service connect outbound to Restate Cloud, so the
-service does not need to expose an inbound HTTP port. Enable the `tunnel` feature:
+With the optional, Unix-only `tunnel` feature, `connect` serves the endpoint over outbound
+connections to Restate Cloud, so the service does not need to expose an inbound port:
 
 ```toml
 [dependencies]
-restate-sdk = { version = "0.11", features = ["tunnel"] }
+restate-sdk = { version = "0.14", features = ["tunnel"] }
 tokio = { version = "1", features = ["full"] }
 ```
-
-When default features are disabled, select a crypto provider explicitly by adding either
-`rust_crypto` or `aws_lc_rs` alongside `tunnel`. If both are enabled, `rust_crypto` is selected
-deterministically.
-
-The Restate operator injects the discovery and authentication settings, so an operator-managed
-deployment needs no application-side tunnel configuration:
 
 ```rust
 use restate_sdk::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = Endpoint::builder().bind(Greeter).build();
-    Tunnel::new(endpoint).run().await?;
+    connect(Endpoint::builder().bind(Greeter).build()).await?;
     Ok(())
 }
 ```
 
-See the [complete tunnel example](examples/tunnel.rs).
+`connect` needs a connect key and a deployment name:
+
+| Setting | Option | Environment variable |
+|---|---|---|
+| Connect key (`rstcloudv1_…`, from the Cloud UI: Development → Configure SDK). It carries the environment, the region, the request signing key and usually the API key. | `ConnectOptions::key` | `RESTATE_CONNECT_KEY` |
+| Deployment name, shared by all replicas. It is what you register, as `connect://<name>`. | `ConnectOptions::name` | `RESTATE_CONNECT_NAME` |
+| Token, when the key carries no API key | `ConnectOptions::auth_token` / `auth_token_file` | `RESTATE_AUTH_TOKEN` / `RESTATE_INPROC_AUTH_TOKEN_FILE` |
+
+```shell
+RESTATE_CONNECT_KEY=rstcloudv1_... RESTATE_CONNECT_NAME=greeter cargo run
+```
+
+Once connected, the SDK logs how to register the deployment, for example
+`restate deployments register connect://greeter`. `connect` runs until `SIGINT` or `SIGTERM`:
+the first signal drains in-flight invocations (up to `ConnectOptions::shutdown_grace`, two
+minutes by default), a second one stops at once. `connect_with_options` takes the options in
+code, and `TunnelConnection::connect` returns a handle for applications that manage their own
+lifecycle (no signal handlers; call `shutdown()` on it).
+
+A deployment managed by the Restate operator needs no configuration: without a connect key, the
+operator's `RESTATE_INPROC_*` variables are used.
+
+The tunnel's TLS follows the crypto feature: `rust_crypto` (the default) uses ring, `aws_lc_rs`
+uses aws-lc-rs and offers the post-quantum `X25519MLKEM768` key exchange first. When default
+features are disabled, enable one of them alongside `tunnel`. If both are enabled, `rust_crypto`
+is selected.
+
+See the [complete example](examples/tunnel.rs).
+
+### Migrating from `Tunnel`
+
+`Tunnel` is deprecated. It keeps working, including the environment variables it reads, but
+`connect` takes a connect key instead of separate coordinates, and does **not** read
+`RESTATE_ENVIRONMENT_ID`, `RESTATE_TUNNEL_NAME`, `RESTATE_SIGNING_PUBLIC_KEY`,
+`RESTATE_TUNNEL_SERVERS_SRV` or `RESTATE_TUNNEL_WORKER_ID`:
+
+| `Tunnel` | Environment variable read by `Tunnel` | Replacement |
+|---|---|---|
+| `environment_id`, `signing_public_key`, `region` | `RESTATE_ENVIRONMENT_ID`, `RESTATE_SIGNING_PUBLIC_KEY` | `ConnectOptions::key` / `RESTATE_CONNECT_KEY` (the connect key carries them) |
+| `tunnel_name` | `RESTATE_TUNNEL_NAME` | `ConnectOptions::name` / `RESTATE_CONNECT_NAME` |
+| `tunnel_servers`, `tunnel_servers_srv` | `RESTATE_TUNNEL_SERVERS_SRV` | `ConnectOptions::servers` |
+| `tunnel_worker_id` | `RESTATE_TUNNEL_WORKER_ID` | `ConnectOptions::worker_id` |
+| `auth_token`, `auth_token_file` | `RESTATE_AUTH_TOKEN`, `RESTATE_INPROC_AUTH_TOKEN_FILE` | `ConnectOptions::auth_token`, `auth_token_file`; same variables |
+| `shutdown_grace` | | `ConnectOptions::shutdown_grace` |
+| `Tunnel::new(endpoint).run()` | | `connect(endpoint)` |
+| `Tunnel::new(endpoint).connect()` | | `TunnelConnection::connect(endpoint, options)` |
+
+The operator's `RESTATE_INPROC_*` variables work with both.
 
 ## Running on Lambda
 
@@ -159,7 +215,7 @@ First, enable the `lambda` feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-restate-sdk = { version = "0.8", features = ["lambda"] }
+restate-sdk = { version = "0.14", features = ["lambda"] }
 tokio = { version = "1", features = ["full"] }
 ```
 

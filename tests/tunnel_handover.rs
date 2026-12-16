@@ -1,4 +1,6 @@
 #![cfg(feature = "tunnel")]
+// Exercises the deprecated `Tunnel` builder end to end against the shared-core engine.
+#![allow(deprecated)]
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

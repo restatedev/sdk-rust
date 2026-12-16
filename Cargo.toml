@@ -83,48 +83,40 @@ http_server = [
 ]
 tracing-span-filter = ["dep:tracing-subscriber"]
 lambda = [ "dep:http-serde", "dep:lambda_runtime", "dep:aws_lambda_events"]
-# jsonwebtoken crypto backend pass-through for request identity verification.
+# Crypto backend pass-through, to restate-sdk-shared-core: request identity verification
+# (jsonwebtoken) and, with `tunnel`, the tunnel's TLS (rustls: ring or aws-lc-rs).
 # Enable exactly one (or call jsonwebtoken's CryptoProvider::install_default yourself).
-rust_crypto = ["restate-sdk-shared-core/rust_crypto", "jsonwebtoken?/rust_crypto"]
-aws_lc_rs = ["restate-sdk-shared-core/aws_lc_rs", "jsonwebtoken?/aws_lc_rs"]
+# If both are enabled, `rust_crypto` is selected.
+rust_crypto = ["restate-sdk-shared-core/rust_crypto"]
+# With `tunnel`, aws-lc-rs also offers the post-quantum X25519MLKEM768 key exchange first.
+aws_lc_rs = ["restate-sdk-shared-core/aws_lc_rs", "rustls?/prefer-post-quantum"]
+# The in-process Restate Cloud tunnel (`connect`). The engine lives in restate-sdk-shared-core.
 tunnel = [
     "hyper",
     "hyper/server",
     "hyper/http2",
-    "dep:hickory-resolver",
-    "dep:hostname",
-    "dep:hyper-util",
-    "dep:jsonwebtoken",
-    "hyper-util/tokio",
-    "rand",
+    "restate-sdk-shared-core/tunnel",
+    "dep:bs58",
     "dep:rustls",
-    "rustls/aws_lc_rs",
-    "dep:rustls-native-certs",
-    "dep:socket2",
-    "dep:tokio-rustls",
-    "dep:tokio-util",
-    "dep:url",
-    "tokio/io-util",
     "tokio/macros",
-    "tokio/net",
     "tokio/rt",
     "tokio/signal",
+    # Not needed by the tunnel anymore, but enabled by it since v0.12: keep `ctx.rand()`
+    # and `ctx.rand_uuid()` available to `--no-default-features --features tunnel` builds.
+    "rand",
     "uuid",
-    "uuid/v4",
 ]
 
 [dependencies]
+bs58 = { version = "0.5", optional = true }
 bytes = "1.11"
 futures = "0.3"
-hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"], optional = true }
-hostname = { version = "0.4", optional = true }
 http = "1.4"
 http-body = "1.0.1"
 http-body-util = "0.1"
 hyper = { version = "1.8", optional = true}
 hyper-util = { version = "0.1", default-features = false, optional = true }
 json-serde = "1.1"
-jsonwebtoken = { version = "10.3", default-features = false, optional = true }
 pin-project-lite = "0.2"
 percent-encoding = "2.3"
 rand = { version = "0.10", optional = true }
@@ -132,19 +124,15 @@ regress = "0.10"
 reqwest = { version = "0.13", optional = true }
 restate-sdk-macros = { version = "0.13", path = "macros" }
 restate-sdk-shared-core = { version = "=8.7.4", features = ["request_identity", "sha2_random_seed", "http"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
-rustls-native-certs = { version = "0.8", optional = true }
+# Only for its `prefer-post-quantum` feature (see `aws_lc_rs`): the tunnel's TLS lives in shared-core.
+rustls = { version = "0.23", default-features = false, optional = true }
 schemars = { version = "1.2", optional = true }
 serde = "1.0"
 serde_json = "1.0"
-socket2 = { version = "0.6", optional = true }
 thiserror = "2.0"
 tokio = { version = "1.49", default-features = false, features = ["sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }
-tokio-util = { version = "0.7", default-features = false, features = ["rt"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["registry"], optional = true }
-url = { version = "2.5", optional = true }
 uuid = { version = "1.20", optional = true }
 http-serde = { version = "2.1.1", optional = true }
 aws_lambda_events = { version = "1.0", optional = true }
@@ -166,12 +154,15 @@ base64 = "0.22"
 bs58 = "0.5"
 ed25519-dalek = "2"
 hyper = { version = "1.8", default-features = false, features = ["client", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 trybuild = "1.0"
 reqwest = { version = "0.13", features = ["json"] }
 rand = "0.10"
 schemars = "1.2"
+uuid = "1.20"
 
 [build-dependencies]
 jsonptr = "0.7"

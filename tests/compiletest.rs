@@ -1,4 +1,4 @@
-// One UI fixture deliberately instantiates `HttpServer`; run this suite only
+// One UI fixture deliberately calls `serve`; run this suite only
 // when that public surface is enabled. Minimal tunnel-only test matrices still
 // exercise all tunnel unit and integration tests.
 #[cfg(feature = "http_server")]

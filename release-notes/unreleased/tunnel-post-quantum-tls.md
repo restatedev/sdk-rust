@@ -1,23 +1,25 @@
-# Release Notes: Post-quantum TLS for the Restate Cloud tunnel
+# Release Notes: Post-quantum TLS for the Restate Cloud tunnel with `aws_lc_rs`
 
 ## Behavioral Change
 
 ### What Changed
-Tunnel connections now always use rustls' aws-lc-rs provider with
-`X25519MLKEM768` as the preferred key exchange group, regardless of whether the
-`rust_crypto` or `aws_lc_rs` feature is enabled. `X25519`, `SECP256R1`, and
-`SECP384R1` remain available as fallbacks.
+With the `aws_lc_rs` feature, tunnel connections now offer `X25519MLKEM768` as the preferred key
+exchange group, with `X25519`, `SECP256R1` and `SECP384R1` as fallbacks. The SDK enables rustls'
+`prefer-post-quantum` feature for this.
+
+With `rust_crypto` (the default), the tunnel's TLS is unchanged from v0.13.0: it uses ring, which
+has no ML-KEM, so the key exchange is classical `X25519`.
 
 ### Why This Matters
-The ring provider has no ML-KEM support, so tunnels previously negotiated
-classical X25519 only. The tunnel now sets its own key exchange
-groups with `X25519MLKEM768` first, so every tunnel connection offers
+Restate Cloud's tunnel servers support `X25519MLKEM768`, so `aws_lc_rs` tunnels now get
 post-quantum key exchange.
 
 ### Impact on Users
-- No API changes. Servers without `X25519MLKEM768` still connect with one of the
-  classical groups above. Restate Cloud's tunnel servers support it.
-- The `rust_crypto` / `aws_lc_rs` features still select the crypto backend for
-  jsonwebtoken and the shared core; they no longer affect the tunnel's TLS stack.
-- The `tunnel` feature now builds `aws-lc-sys`, which needs a C compiler, also
-  when `rust_crypto` is selected.
+- No API changes. Servers without `X25519MLKEM768` still connect with a classical group.
+- To get post-quantum key exchange, build with `--no-default-features --features
+  tunnel,aws_lc_rs` (plus the other features you use). `aws-lc-sys` needs a C compiler.
+- If both `rust_crypto` and `aws_lc_rs` are enabled, `rust_crypto` (ring) is selected.
+- As in v0.13.0: if rustls ends up with both its ring and aws-lc-rs providers in your build (for
+  example `rust_crypto` plus another crate that enables aws-lc-rs), crates that build a rustls
+  config without choosing a provider panic at runtime. Install a process-wide default with
+  `rustls::crypto::CryptoProvider::install_default`, or use `aws_lc_rs` consistently.
