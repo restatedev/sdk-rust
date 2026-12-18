@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
-use tracing::warn;
+use tracing::{info, warn};
 
 pin_project! {
     /// Future that will stop polling when handler is suspended/failed
@@ -41,12 +41,21 @@ where
 
         match this.handler_state_rx.try_recv() {
             Ok(e) => {
-                warn!(
-                    rpc.system = "restate",
-                    rpc.service = %this.handler_context.service_name(),
-                    rpc.method = %this.handler_context.handler_name(),
-                    "Error while processing handler {e:#}"
-                );
+                if e.is_suspended() {
+                    info!(
+                        rpc.system = "restate",
+                        rpc.service = %this.handler_context.service_name(),
+                        rpc.method = %this.handler_context.handler_name(),
+                        "Invocation suspended"
+                    );
+                } else {
+                    warn!(
+                        rpc.system = "restate",
+                        rpc.service = %this.handler_context.service_name(),
+                        rpc.method = %this.handler_context.handler_name(),
+                        "Error while processing handler {e:#}"
+                    );
+                }
                 this.handler_context.consume_to_end();
                 Poll::Ready(Err(e))
             }
