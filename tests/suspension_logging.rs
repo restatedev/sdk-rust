@@ -102,15 +102,15 @@ async fn invoke(handler: &str) -> Vec<(Level, String)> {
 async fn suspension_is_not_logged_as_a_failure() {
     let events = invoke("suspend").await;
 
-    assert!(
-        events
-            .iter()
-            .any(|(level, message)| *level == Level::INFO && message == "Invocation suspended"),
-        "Expected the suspension to be logged at INFO, got {events:?}"
-    );
-    assert!(
-        events.iter().all(|(level, _)| *level > Level::WARN),
-        "A suspension is not a failure, it must not log at WARN or ERROR, got {events:?}"
+    // A suspension is not a failure: it's logged once at INFO, and nothing at WARN or ERROR
+    let logged: Vec<_> = events
+        .iter()
+        .filter(|(level, _)| *level <= Level::INFO)
+        .collect();
+    assert_eq!(
+        logged,
+        [&(Level::INFO, "Invocation suspended".to_owned())],
+        "Expected a single event at INFO or above, the suspension"
     );
 }
 
