@@ -59,6 +59,16 @@ impl Error {
         ))
     }
 
+    /// Returns true if the invocation suspended. This is not a failure: Restate resumes the
+    /// invocation once it can make progress.
+    pub(crate) fn is_suspended(&self) -> bool {
+        match &self.0 {
+            ErrorInner::Suspended => true,
+            ErrorInner::VM(e) => e.is_suspended_error(),
+            _ => false,
+        }
+    }
+
     /// Returns the HTTP status code for this error.
     pub fn status_code(&self) -> u16 {
         match &self.0 {
@@ -755,7 +765,10 @@ impl Body for InvocationRunnerBody {
             match fut.poll_unpin(cx) {
                 Poll::Ready(res) => {
                     if let Err(e) = res {
-                        warn!("Handler failure: {e:?}")
+                        // The suspension is logged by HandlerStateAwareFuture
+                        if !e.is_suspended() {
+                            warn!("Handler failure: {e:?}")
+                        }
                     }
                     self.output_rx.close();
                 }
