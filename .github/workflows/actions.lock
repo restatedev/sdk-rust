@@ -25,7 +25,7 @@ workflows:
         - 'docker/setup-buildx-action@v3.12.0'
         - 'docker/setup-docker-action@v4.7.0'
         - 'docker/setup-qemu-action@v3.7.0'
-        - 'restatedev/e2e@v2.4'
+        - 'restatedev/e2e@v2.5'
         - 'warpbuilds/cache@v1.4.13'
     '.github/workflows/pullfrog.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
@@ -118,9 +118,9 @@ dependencies:
         commit: 'sha1-895164fc90f5c493e72693c919c6cf269af158eb'
         owner_id: 223181266
         repo_id: 1032749534
-    'restatedev/e2e@v2.4':
-        ref: 'v2.4'
-        commit: 'sha1-3e9e558b7391f614d515ccc6ca0eb5c05ce47765'
+    'restatedev/e2e@v2.5':
+        ref: 'v2.5'
+        commit: 'sha1-f5fe3b93e3180f441991a30648fdabf3c26e5710'
         owner_id: 97341811
         repo_id: 489007488
         uses:
